@@ -1,0 +1,62 @@
+# lac 配置模板
+# 全局配置：~/.lac/config/config.toml（所有 lac 文件都在 ~/.lac 下）
+# 项目覆盖：<项目>/.lac/config.toml
+# 环境变量：LAC_PROVIDER / LAC_MODEL / LAC_API_KEY / LAC_BASE_URL / LAC_APPROVAL / LAC_MAX_TURNS / LAC_STREAM_IDLE_TIMEOUT
+# 优先级（低 → 高）：全局配置 < 项目配置 < 环境变量 < 命令行参数
+# 也可在交互终端运行 `lac -cm` 打开模型配置弹窗，选择 Provider 并配置模型 / base_url / api_key /
+# context_window（仅更新这些键并保留本文件其它配置与注释；API Key 掩码显示、不写入日志）
+
+provider = "openai"          # openai（任意 OpenAI 兼容端点）| anthropic | ollama | magpie
+# magpie：本地 Magpie 网关（默认模型 group/freeauto），自动从 ~/.config/magpie/gateway.json
+#         读取地址，可用环境变量 MAGPIE_ADDR（host:port 或 URL）覆盖；可选 MAGPIE_API_KEY
+#         请求会带当前会话 ID（session_id / x-client-request-id / x-session-affinity），
+#         让 Magpie 固定上游通道并复用 prompt 缓存
+model = "gpt-4o"             # 留空则使用 provider 默认模型
+# api_key = "sk-..."         # 建议改用 OPENAI_API_KEY / ANTHROPIC_API_KEY 环境变量；
+#                            # 设置了自定义 base_url（本地 vLLM / llama.cpp 等）时可省略
+# base_url = "https://api.openai.com/v1"  # 可指向 DeepSeek / 通义 / OpenRouter / 本地服务
+
+max_turns = 24               # 单次任务最大推理轮次，达到上限会停止并提示（不会丢弃进度）
+# context_window 留空/注释时按当前 provider/model 自动推断（gpt-4o 128k、claude 200k、qwen2.5-coder 32k、group/freeauto 1m、未知模型保守 32k）
+# context_window = 128000    # 可选：显式覆盖模型推断值，用于触发折叠与摘要压缩
+max_output_tokens = 8192     # 单次回复的最大 token 数
+# temperature = 0.2
+
+approval = "prompt"          # prompt: 写操作/命令需确认 | auto: 全部允许 | strict: 仅只读 + allowed_commands
+workspace_only = true        # 文件工具限制在当前工作目录内（解析符号链接，拒绝 '..' 穿越）
+shell_timeout_secs = 120     # 单条 shell 命令的默认超时上限（秒）；模型可通过 timeout_secs 调小
+stream_idle_timeout_secs = 120  # 流式响应两次数据间的最大静默秒数（连接超时固定 15s，无总请求超时，长推理不会被误杀）
+max_tool_output_bytes = 32768  # 单个工具结果回传给模型的最大字节数
+
+# 命令白名单：命中后无需审批（strict 模式下也只放行这些）。
+# 匹配规则：命令必须等于前缀，或前缀后紧跟空白；包含 ; & | ` $ < > ( ) 换行 等 shell 控制符的命令一律不命中。
+allowed_commands = ["cargo test", "cargo check", "cargo build", "cargo clippy", "git status", "git diff", "git log"]
+
+# 额外注入的 system prompt（项目内的 AGENT.md / AGENTS.md / CLAUDE.md / LAC.md 会自动读取）
+# system_prompt = "始终用中文回复，代码注释保持简洁。"
+
+# 项目指令注入预算：超出时保留前 2/3 与后 1/3，并提示完整文件路径（避免巨型 AGENTS.md 撑爆 token）
+instructions_max_chars = 4000        # 单个指令文件最多注入的字符数（0 表示不注入）
+instructions_total_max_chars = 6000  # 所有项目指令文件合计字符上限
+
+# 技能（渐进式披露）：系统提示只注入一行索引，正文由模型按需通过 skill 工具加载
+skills_enabled = true        # false 时关闭技能索引与 skill 工具（会话内也可用 /skills on|off 临时切换）
+# skill_dirs = ["~/my-skills", ".team-skills"]  # 额外技能目录（支持 ~）；项目 .lac/skills 优先级更高
+#
+# 技能文件位置（同名后者覆盖前者）：
+#   内置（commit / review / debug / test / plan / docs）
+#   全局   ~/.lac/config/skills/<name>.md 或 <name>/SKILL.md
+#   项目   从工作目录向上逐级查找 .lac/skills/
+# 新建模板：lac skill new <name> [--global]    查看：lac skill list / lac skill show <name>
+
+# MCP server（stdio），其工具会以 mcp__<server>__<tool> 注册，执行前按 execute 级权限审批
+[mcp.example]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# env = { API_KEY = "..." }
+
+# 操作与错误日志：逐行 JSONL，记录每个操作（模型请求、工具调用、审批、会话等）与所有报错
+log_enabled = true           # false 关闭日志（也可用环境变量 LAC_LOG=off）
+log_level = "info"           # debug（含完整工具参数）| info | warn | error
+# log_dir = "~/.lac/log"  # 默认 ~/.lac/log，支持 ~
+# 查看：lac logs [--limit N] [--errors] [--session <id>] [--json] [--path] [--clear]
