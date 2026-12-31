@@ -123,9 +123,13 @@ const TOOLS: &str = r#"工具返回值会回传给模型；出错时以 "Error: 
                             stdout/stderr 共享输出预算（避免 stderr 被二次截断），超时回传超时前输出片段；
                             非零退出标为失败（文本仍含 exit code / stdout / stderr）；git status / diff / log 也走它
   skill           [read]     按名称加载技能正文；action="list" 列出全部技能名（可加 query 过滤）
+  subagent        [read]     只读研究子智能体编排：tasks 1-4 项并行、独立上下文、不改文件、不可递归；
+                            子智能体仅可用 read_file / search / skill，轮次 ≤ min(max_turns, 8)，
+                            全局并发 4；按任务公平截断汇总标题/轮次/工具调用/tokens/结论；全部失败以 Error: 回传
   mcp__<server>__<tool> [execute]  来自 stdio MCP server 的远程工具
 
-共 6 个核心内置工具（list_files/grep 已合并为 search，git 工具改由 exec_command 执行），以压低每轮固定 schema 的 token。
+共 6 个核心内置工具（list_files/grep 已合并为 search，git 工具改由 exec_command 执行），以压低每轮固定 schema 的 token；
+启动时另注册 1 个只读编排工具 subagent（含其 schema 总字节仍 < 4KB）。
 同轮连续的 read 权限工具调用会并行执行，结果仍按调用顺序回填；write / execute 逐个审批与执行。
 截断输出、工具错误与审批拒绝都带可操作的下一步提示（strict 拒绝与用户拒绝区分开）。
 Provider 的流内错误、停止原因与瞬时故障重试（429 / 5xx / 断流）都会记为日志并在必要时提示，不会静默返回空答案；最后一轮会要求模型直接收尾总结。
@@ -186,7 +190,7 @@ const SLASH: &str = r#"TUI 与 inline REPL 共用（输入 / 后按 Tab 自动�
   /model [name]          查看或切换模型（即时生效）
   /provider [name]       查看或切换 openai / anthropic / ollama / magpie
   /approval [mode]       查看或切换 prompt / auto / strict
-  /tools                 列出已注册工具（含 MCP）
+  /tools                 列出已注册工具（含 subagent 与 MCP）
   /skills [list|on|off|reload] 查看技能、开关索引或重新扫描
   /sessions              列出历史会话
   /resume [id|latest]    恢复历史会话（TUI 中同步回显）
@@ -277,6 +281,8 @@ const SECURITY: &str = r#"三个权限等级：read（自动放行）< write（�
     exec_command 显示完整命令。
   - strict 模式下 allowed_commands 仍然生效。
   - Shell 命令本身可以访问工作区之外的路径；workspace_only 只约束文件工具。
+  - subagent 为只读编排（自动放行、无需审批），但会按任务发起额外模型调用并消耗 token；
+    子智能体只拿到只读工具子集、不写父上下文，结果受 max_tool_output_bytes 限制。
   - 非交互运行（管道、CI）时 prompt 模式下的写/执行默认拒绝，请改用交互终端或显式指定
     --approval auto / strict。"#;
 
@@ -346,7 +352,7 @@ const DOCTOR: &str = r#"用法
   基本信息   版本、目标平台、可执行文件路径、工作目录是否可写
   配置       全局/项目配置文件是否存在、项目指令文件、配置能否解析
   模型       Provider、模型、端点、API Key 来源、审批策略、上下文参数
-  环境       会话目录与大小、sh、git、内置工具数量、技能数量与索引大小、MCP 配置
+  环境       会话目录与大小、sh、git、内置工具数量（6 核心 + subagent 编排）、技能数量与索引大小、MCP 配置
   端点探测   OpenAI 兼容 GET /models；Ollama GET /api/tags（--net 时）
 
 退出码

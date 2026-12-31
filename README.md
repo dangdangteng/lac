@@ -2,11 +2,11 @@
 
 一个用 Rust 写的终端编码代理（CLI Coding Agent）：多 Provider 流式对话 + 工具调用（文件 / 搜索 / Shell / MCP）+ 分级权限审批 + 会话存档，自带 ratatui 全屏 TUI 与行内（inline）两种界面。
 
-> 当前版本：1.0.24（与 `Cargo.toml` / `lac --version` / 发行包名一致，打包由 `package.sh` 自动读取版本号）
+> 当前版本：1.0.25（与 `Cargo.toml` / `lac --version` / 发行包名一致，打包由 `package.sh` 自动读取版本号）
 
 - **单二进制、单 crate**：`cargo build --release` 即得 `lac`
 - **四种模型接入**：任意 OpenAI 兼容端点、Anthropic、Ollama 本地模型、Magpie 本地网关（自动发现地址，用量归属 `lac`）
-- **6 个核心内置工具 + MCP 动态扩展**：`read_file` / `write_file` / `edit_file`、`search`（列文件 + 正则搜索）、`exec_command`（Shell 与 git 等命令）、`skill`，另可挂载 MCP 工具
+- **6 个核心内置工具 + 只读研究子智能体 + MCP 动态扩展**：`read_file` / `write_file` / `edit_file`、`search`（列文件 + 正则搜索）、`exec_command`（Shell 与 git 等命令）、`skill`，另含只读编排工具 `subagent`（并行隔离调查，不改文件、不可递归），并可挂载 MCP 工具
 - **思考过程可见且与回答隔离**：流式识别 OpenAI 兼容的 `reasoning_content` / `reasoning`、Anthropic 的 `thinking_delta`、Ollama 的 `thinking`，存入独立的 `thinking` 侧信道（参考 pi 的 typed thinking block），inline 以暗色「✎ 思考」输出，TUI 独立展示并可折叠（思考正文统一蓝色斜体 Markdown，代码块保留语法高亮，与默认颜色的回答正文清晰区分）；思考不拼入回答文本、不回传模型、不落盘（不占后续 token，也不破坏缓存前缀）；stdout 非 TTY（重定向 / 管道 / 被其他代理调用）时 stdout 只输出最终回答文本，思考与工具轨迹走 stderr
 - **缓存优先与多实例**：lac 负责高效（小请求体、稳定前缀、会话亲和），模型负责准确率；历史在低于 80% 窗口时保持 append-only 不重写前缀，统计并显示缓存命中；`--instance <name>`（或 `LAC_INSTANCE`）区分多开的实例
 - **技能系统（渐进式披露）**：系统提示只放一行索引，任务匹配时用 `skill` 工具按需加载正文，兼顾能力与 token 损耗；内置 6 个技能，支持全局 / 项目 / 自定义目录覆盖
@@ -315,7 +315,7 @@ TUI 与 inline REPL 共用。输入 `/` 后按 `Tab` 自动补全并循环切换
 | `/model [name]` | 查看 / 切换模型（即时生效） |
 | `/provider [name]` | 查看 / 切换 `openai` / `anthropic` / `ollama` / `magpie` |
 | `/approval [mode]` | 查看 / 切换 `prompt` / `auto` / `strict` |
-| `/tools` | 列出已注册工具（含 MCP 工具） |
+| `/tools` | 列出已注册工具（含 `subagent` 与 MCP 工具） |
 | `/skills [list\|on\|off\|reload]` | 查看技能与索引大小、开关技能索引、重新扫描技能目录 |
 | `/sessions` | 列出历史会话 |
 | `/resume [id\|latest]` | 恢复历史会话（TUI 中同步回显） |
@@ -326,7 +326,7 @@ TUI 与 inline REPL 共用。输入 `/` 后按 `Tab` 自动补全并循环切换
 
 工具返回值统一回传给模型；出错时以 `Error: ...` 文本回传，模型可自行修正而不是中断整个任务。为减少模型「再试一轮」，结果与错误都带可操作的下一步：输出截断会说明如何续读（`exec_command` 建议重定向后用 `read_file` 分页、`search` 建议缩小范围或提高 `max_results`）；未知工具错误会列出可用工具并提示 `search`；`exec_command` 超时会回传超时前的 stdout/stderr 片段并提示调大 `timeout_secs` 或重定向排查；审批拒绝区分 `strict` 策略拒绝（不要重试）与用户临时拒绝（换方案或询问）；`write_file` / `edit_file` 回执附带带行号的结果片段（`write_file` 区分「已创建」与「已覆盖（原 N 行 → 新 M 行）」），通常无需再 `read_file` 复核。同一轮里**连续的 `read` 权限工具调用**（如多个 `read_file` / `search`）会并行执行，结果按调用顺序回填；`write` / `execute` 类工具仍逐个审批、逐个执行。
 
-内置工具刻意收紧到 6 个核心工具（原先 10 个工具）：`list_files` 与 `grep` 合并为 `search`，`git_status` / `git_diff` / `git_log` 移除（直接用 `exec_command` 执行 `git status` / `git diff` / `git log`），以降低每轮固定工具 schema 的 token 开销（约 4.1KB → 约 2.7KB）。
+内置工具刻意收紧到 6 个核心工具（原先 10 个工具）：`list_files` 与 `grep` 合并为 `search`，`git_status` / `git_diff` / `git_log` 移除（直接用 `exec_command` 执行 `git status` / `git diff` / `git log`），以降低每轮固定工具 schema 的 token 开销（约 4.1KB → 约 2.7KB）。在核心 6 工具之外，启动时另注册 1 个只读编排工具 `subagent`（含其 schema 总字节仍 < 4KB）；核心 6 工具的 schema 预算守卫不变。
 
 | 工具 | 权限 | 说明 |
 |---|---|---|
@@ -336,7 +336,10 @@ TUI 与 inline REPL 共用。输入 `/` 后按 `Tab` 自动补全并循环切换
 | `search` | read | `mode="content"`（默认）按正则搜内容，输出 `文件:行:内容`；`literal=true` 切字面量（搜 `foo[0]`、`->` 等无需转义）；`glob` 同时按文件名与相对路径过滤（如 `*.rs`、`src/**/*.rs`）；`context`（0–3）附带命中前后各 N 行（上下文行写作 `文件:行-内容`，相邻命中按 文件+行号 去重）；`mode="files"` 按 glob 列文件。跳过 `.git`/`target`/`node_modules`/`.lac`/`dist`/`.venv`/`build`/`out`/`.next`/`__pycache__`/`vendor`/`coverage` 等构建目录，以及搜索根 `.gitignore` 中的目录级规则；跳过二进制与大文件，单行超过 300 字符记 `…`；`max_results` 默认 content 100 / files 200，上限按命中行数计（上下文行不占用配额） |
 | `exec_command` | execute | `sh -c` 执行，可选 `cwd` 与 `timeout_secs`（不超过 `shell_timeout_secs`）；独立进程组，超时/中断会终止整棵进程树；stdout/stderr 共享同一输出字节预算（小流先保完整，避免 stderr 被二次截断），超时回传超时前输出片段；非零退出在界面与日志中标为失败（回传文本仍含退出码/stdout/stderr）；git 操作也走这里 |
 | `skill` | read | 按名称加载技能正文（先看系统提示中的技能索引；同一技能只加载一次，重复调用只返回一句提示）；`{"action":"list"}`（可加 `query`）列出全部技能名，作为索引超预算时的自查兜底 |
+| `subagent` | read | 只读研究子智能体编排：`tasks` 接受 1–4 个独立调查任务并行执行，各自隔离消息上下文与技能加载状态，只可调用只读子集（`read_file`/`search`/`skill`，不修改文件、不可递归）；子智能体轮次 ≤ min(`max_turns`, 8)，全局并发上限 4；结果汇总每个任务的标题、轮次、工具调用、tokens 与结论，按 `max_tool_output_bytes` 公平截断；全部失败时以 `Error:` 回传并标为失败。适合多模块排查、大范围定位与多方案调研，避免原始输出撑满主上下文 |
 | `mcp__<server>__<tool>` | execute | 来自 stdio MCP server 的远程工具 |
+
+> `subagent` 内部子智能体的 token 用量单独统计在结果行中，不计入父会话的 `Usage` / 上下文占比；子智能体消息不写入会话文件。父任务被中断（Ctrl+C）时子任务随异步 future 一并取消。
 
 ## 技能系统
 
@@ -434,6 +437,7 @@ when: 发布 / release / 上线    # 进入索引，可省略
 - 审批弹窗展示的是**将要发生的事**：`write_file`/`edit_file` 显示内容或 diff 预览（最多各 8 行，更长的会标注剩余行数），请据此判断。
 - `strict` 模式下 `allowed_commands` 仍然生效（设计如此，便于只放行测试/构建类命令）。
 - Shell 命令本身可以做任何事（包括访问工作区之外的路径），`workspace_only` 只约束文件工具——这是所有同类工具的共性，请结合 `prompt`/`strict` 模式使用。
+- `subagent` 为只读编排工具，无需审批，但会按任务发起额外的模型调用并消耗 token；子智能体只拿到只读工具子集且不写父上下文，结果受 `max_tool_output_bytes` 限制。
 - 通过管道等非交互方式运行时，`prompt` 模式下的写/执行操作会默认拒绝；请改用交互终端，或显式指定 `--approval auto` / `strict`。
 
 ## 配置
@@ -568,10 +572,11 @@ src/
 │   ├── anthropic.rs Anthropic Messages（SSE，tool_use 增量，thinking_delta，边构造边合并同角色，prompt cache 断点）
 │   └── ollama.rs    Ollama /api/chat（NDJSON）
 ├── tools/
-│   ├── mod.rs       Tool/Approver trait、Registry（schema 缓存、is_read_only、原地截断输出）、权限判定、路径边界、args_brief/describe_call
+│   ├── mod.rs       Tool/Approver trait、Registry（schema 缓存、is_read_only、read_only_subset、原地截断输出）、权限判定、路径边界、args_brief/describe_call
 │   ├── approval.rs  CliApprover / AutoApprover / StrictApprover
 │   ├── fs.rs        文件读写编辑、search（mode=content 正则搜索 / mode=files glob 列文件；阻塞 I/O 走 spawn_blocking；分页页脚不被截断；编辑未命中定位提示）
 │   ├── shell.rs     exec_command（进程组、超时、边读边截断；git 命令也由它执行）
+│   ├── subagent.rs  只读研究子智能体编排（独立上下文并行调查、防递归、子轮次上限与全局并发、公平截断、全失败错误回传）
 │   └── mcp.rs       stdio MCP 客户端（并行连接）
 ├── session.rs       JSONL 会话存储（借用序列化 + 批量追加 + 复用缓冲解析 + create_new 原子创建防多实例碰撞）
 ├── ui.rs            inline 渲染（`Lanes` 双通道：TTY 下思考暗色 inline；非 TTY stdout 仅答案、思考/工具/统计走 stderr）、banner（含实例名）、会话列表
@@ -588,7 +593,7 @@ src/
 ## 开发与测试
 
 ```bash
-cargo test                        # 152 个单元测试（引擎修复/并行只读批/提示缓存/指令预算、上下文缓存前缀稳定与结构化摘要、上下文统计占比（含 1m 窗口）/对话与固定开销分离/手动强制压缩/清空判定/导出格式、模型按 provider/model 推断上下文窗口与显式覆盖、模型配置弹窗字段/Provider 草稿/上下文窗口自动跟随与手改覆盖/校验/掩码/脏确认/渲染与 toml_edit 保留式保存、`-cm` 别名解析、消息区 Tab/Shift+Tab 在工具与思考项间循环跳转、思考 Markdown 着色与代码高亮保留、消息区按显示宽度折行与样式保持、TUI 顶部上下文对话用量/固定开销/占比与阈值配色、实时 ContextStats 事件、环境快照与尾部预算提示、流式解析/思考侧信道隔离与 UTF-8、inline 双通道输出（非 TTY 仅答案 / TTY 保留思考）、会话亲和头与实例头、工具 search 合并/上下文行与 schema 预算、工具分页与写改回执（创建/覆盖区分）、未知工具与越界 offset 可操作错误、exec_command 超时保留部分输出与双流共享预算、截断与拒绝提示、斜杠命令 Tab 补全与循环切换、配置白名单、~/.lac 布局与旧目录迁移、日志格式/级别/轮转/清理、技能解析与索引、Markdown 渲染、会话并发创建、跨进程锁与 ephemeral 不落盘、版本一致性、管理命令等）
+cargo test                        # 160 个单元测试（引擎修复/并行只读批/提示缓存/指令预算、上下文缓存前缀稳定与结构化摘要、上下文统计占比（含 1m 窗口）/对话与固定开销分离/手动强制压缩/清空判定/导出格式、模型按 provider/model 推断上下文窗口与显式覆盖、模型配置弹窗字段/Provider 草稿/上下文窗口自动跟随与手改覆盖/校验/掩码/脏确认/渲染与 toml_edit 保留式保存、`-cm` 别名解析、消息区 Tab/Shift+Tab 在工具与思考项间循环跳转、思考 Markdown 着色与代码高亮保留、消息区按显示宽度折行与样式保持、子智能体只读子集与防递归/独立上下文/并行/失败聚合/轮次上限/公平截断/schema 预算、TUI 顶部上下文对话用量/固定开销/占比与阈值配色、实时 ContextStats 事件、环境快照与尾部预算提示、流式解析/思考侧信道隔离与 UTF-8、inline 双通道输出（非 TTY 仅答案 / TTY 保留思考）、会话亲和头与实例头、工具 search 合并/上下文行与 schema 预算、工具分页与写改回执（创建/覆盖区分）、未知工具与越界 offset 可操作错误、exec_command 超时保留部分输出与双流共享预算、截断与拒绝提示、斜杠命令 Tab 补全与循环切换、配置白名单、~/.lac 布局与旧目录迁移、日志格式/级别/轮转/清理、技能解析与索引、Markdown 渲染、会话并发创建、跨进程锁与 ephemeral 不落盘、版本一致性、管理命令等）
 cargo clippy --all-targets        # 零警告
 cargo build
 ```
@@ -602,6 +607,7 @@ cargo build
 - 思考过程（reasoning / thinking）走独立侧信道仅实时展示，不拼入回答文本、不写入会话文件、不回传模型；`--resume` 不会回显旧思考。非交互（stdout 非 TTY）时 stdout 只有最终回答文本，思考与工具轨迹在 stderr。思考是否返回取决于模型与 Provider（如 DeepSeek reasoning 模型、Anthropic thinking_delta、Ollama thinking）；Anthropic 若需 thinking 需由服务端/模型配置开启。
 - 多个实例共享日志文件但各自创建独立会话；同一会话同一时间只允许一个进程写入（`<id>.lock` 排他锁，第二个 `--resume` 会被拒绝）。
 - 同一轮中连续的只读工具调用并行执行；写 / 执行类工具与 MCP 工具仍逐个审批、逐个运行。
+- `subagent` 仅做只读研究，不能修改文件、执行命令或继续派生子智能体；子智能体轮次上限为 `min(max_turns, 8)`、全局并发 4，其内部模型调用与 token 消耗独立统计，过大的任务结果会被公平截断。
 - 项目指令文件（`AGENT.md` 等）只在启动时读取一次，修改后需重启会话生效。
 - token 估算为近似值（ASCII 约 4 字节/token、非 ASCII 按 1 token/字保守估算，并把固定工具 schema 计入），非精确分词。
 - `exec_command` 依赖 `sh -c` 与 Unix 进程组，面向 macOS / Linux。

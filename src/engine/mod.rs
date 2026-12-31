@@ -64,15 +64,15 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(
-        provider: Box<dyn LlmProvider>,
+    pub fn new_shared(
+        provider: Arc<dyn LlmProvider>,
         registry: Arc<Registry>,
         tool_ctx: ToolContext,
         config: Arc<Config>,
     ) -> Self {
         let base_prompt = Arc::new(render_base_prompt(&config, &registry));
         Self {
-            provider: Arc::from(provider),
+            provider,
             registry,
             tool_ctx,
             config,
@@ -663,24 +663,48 @@ fn render_base_prompt(config: &Config, registry: &Registry) -> String {
         })
         .unwrap_or_else(|| "sh".to_string());
     let snapshot = env_snapshot(&config.workdir);
-    let mut s = format!(
-        "你是 lac，一个在本机终端直接读写代码的编码助手。\n\
-         工作目录：{}\n\
-         环境：{} · shell: {shell}\n\
-         {snapshot}\n\
-         工作规则：\n\
-         - 先查证再动手：用 search 定位（mode=files 列文件，默认按正则搜内容），用 read_file 读够上下文（大文件用 offset / limit 分页），不要臆测文件内容。\n\
-         - 修改用 edit_file 精确替换（old_string 需与文件内容逐字符一致，含缩进）；只有新建或整体重写才用 write_file。\n\
-         - 相互独立的只读调用（多个 read_file / search 等）放在同一轮并行发出，减少往返。\n\
-         - 任务匹配技能索引时先用 skill 工具加载正文并遵循；用户当前要求优先于技能，技能优先于这些通用规则。\n\
-         - 写操作与命令需要用户审批；被拒绝时说明原因并给出可手动执行的方案，不要重复同一被拒操作。\n\
-         - 工具输出可能被截断或分页，按提示继续读取；没看到的内容不要当作已知。\n\
-         - 回答简洁清晰，默认使用简体中文；只陈述实际做过和看到的结果。\n\
-         - 结束时用几句话说明：改了什么、如何验证、还有什么未解决。\n\
-         \n可用工具：{tools}\n",
-        config.workdir.display(),
-        std::env::consts::OS,
-    );
+    let read_only_only = !registry
+        .names()
+        .iter()
+        .any(|n| matches!(n.as_str(), "write_file" | "edit_file" | "exec_command"));
+    let mut s = if read_only_only {
+        format!(
+            "你是 lac 派出的只读研究子智能体。\n\
+             工作目录：{}\n\
+             环境：{} · shell: {shell}\n\
+             {snapshot}\n\
+             工作规则：\n\
+             - 只做调查与阅读：不修改文件、不执行命令、不派生子智能体；可用工具已被限定为只读子集。\n\
+             - 先查证再回答：用 search 定位（mode=files 列文件，默认按正则搜内容），用 read_file 读够上下文（大文件用 offset / limit 分页），不要臆测文件内容。\n\
+             - 相互独立的只读调用（多个 read_file / search 等）放在同一轮并行发出，减少往返。\n\
+             - 任务匹配技能索引时先用 skill 工具加载正文并遵循；当前任务要求优先于技能。\n\
+             - 工具输出可能被截断或分页，按提示继续读取；没看到的内容不要当作已知。\n\
+             - 完成后只输出简洁结论（默认简体中文）：结论、关键证据（文件:行号）、风险或未决问题；不要重复大段原文或罗列工具日志。\n\
+             \n可用工具：{tools}\n",
+            config.workdir.display(),
+            std::env::consts::OS,
+        )
+    } else {
+        format!(
+            "你是 lac，一个在本机终端直接读写代码的编码助手。\n\
+             工作目录：{}\n\
+             环境：{} · shell: {shell}\n\
+             {snapshot}\n\
+             工作规则：\n\
+             - 先查证再动手：用 search 定位（mode=files 列文件，默认按正则搜内容），用 read_file 读够上下文（大文件用 offset / limit 分页），不要臆测文件内容。\n\
+             - 修改用 edit_file 精确替换（old_string 需与文件内容逐字符一致，含缩进）；只有新建或整体重写才用 write_file。\n\
+             - 相互独立的只读调用（多个 read_file / search 等）放在同一轮并行发出，减少往返。\n\
+             - 多模块、多方案等独立调研可调用 subagent 并行隔离调查，只回传结论，避免原始输出撑满主上下文。\n\
+             - 任务匹配技能索引时先用 skill 工具加载正文并遵循；用户当前要求优先于技能，技能优先于这些通用规则。\n\
+             - 写操作与命令需要用户审批；被拒绝时说明原因并给出可手动执行的方案，不要重复同一被拒操作。\n\
+             - 工具输出可能被截断或分页，按提示继续读取；没看到的内容不要当作已知。\n\
+             - 回答简洁清晰，默认使用简体中文；只陈述实际做过和看到的结果。\n\
+             - 结束时用几句话说明：改了什么、如何验证、还有什么未解决。\n\
+             \n可用工具：{tools}\n",
+            config.workdir.display(),
+            std::env::consts::OS,
+        )
+    };
     let mut remaining = config.instructions_total_max_chars;
     let per_file = config.instructions_max_chars;
     for path in &config.project_instructions {
@@ -960,6 +984,29 @@ mod tests {
         assert_eq!(git_branch(dir.path()).as_deref(), Some("detached@0123456"));
         let plain = tempfile::tempdir().unwrap();
         assert!(git_branch(plain.path()).is_none());
+    }
+
+    #[test]
+    fn read_only_prompt_identifies_research_subagent_and_omits_write_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut full = Registry::new();
+        crate::tools::register_builtin_tools(&mut full);
+        let subset = full.read_only_subset();
+        let prompt = render_base_prompt(
+            &Config {
+                workdir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            &subset,
+        );
+        assert!(prompt.contains("只读研究子智能体"), "{prompt}");
+        assert!(
+            prompt.contains("可用工具：read_file, search, skill"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("write_file"), "{prompt}");
+        assert!(!prompt.contains("edit_file"), "{prompt}");
+        assert!(!prompt.contains("exec_command"), "{prompt}");
     }
 
     #[test]
@@ -1321,7 +1368,7 @@ mod tests {
             config.clone(),
             Arc::new(crate::tools::approval::AutoApprover),
         );
-        Agent::new(provider, Arc::new(registry), tool_ctx, config)
+        Agent::new_shared(Arc::from(provider), Arc::new(registry), tool_ctx, config)
     }
 
     fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {

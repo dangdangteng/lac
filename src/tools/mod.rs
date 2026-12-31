@@ -2,6 +2,7 @@ pub mod approval;
 pub mod fs;
 pub mod mcp;
 pub mod shell;
+pub mod subagent;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -179,6 +180,18 @@ impl Registry {
         self.tools.get(name).cloned()
     }
 
+    /// Snapshot of read-only tools for child agents: excludes the orchestrator
+    /// itself so subagents cannot recurse, and never includes write/execute tools.
+    pub fn read_only_subset(&self) -> Registry {
+        let mut subset = Registry::new();
+        for (name, tool) in &self.tools {
+            if name != "subagent" && tool.permission() == Permission::Read {
+                subset.tools.insert(name.clone(), tool.clone());
+            }
+        }
+        subset
+    }
+
     /// True when the tool is read-only (no approval needed, safe to run in
     /// parallel with other read-only calls). Unknown tools return false so
     /// they go through the sequential path and report the usual error.
@@ -329,6 +342,29 @@ pub fn args_brief(args: &Value) -> String {
             return format!("{key}={one_line}");
         }
     }
+    if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
+        let labels: Vec<String> = tasks
+            .iter()
+            .take(2)
+            .map(|t| {
+                let raw = t
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| t.get("prompt").and_then(|v| v.as_str()))
+                    .unwrap_or("?");
+                raw.lines().next().unwrap_or("").chars().take(24).collect()
+            })
+            .collect();
+        let more = if tasks.len() > 2 {
+            format!(" 等 {} 项", tasks.len())
+        } else {
+            String::new()
+        };
+        return format!("tasks={}（{}）{more}", tasks.len(), labels.join(" / "))
+            .chars()
+            .take(90)
+            .collect();
+    }
     args.to_string().chars().take(90).collect()
 }
 
@@ -405,6 +441,7 @@ fn truncate_output(mut s: String, max_bytes: usize, tool: &str) -> String {
         }
         "search" => "；可缩小 path/glob、减少 max_results 或使用更精确的 pattern",
         "read_file" => "；请用更小的 limit 或 offset 分页读取",
+        "subagent" => "；请减少 tasks 数量或让各任务更聚焦后重试",
         _ => "；请缩小请求范围",
     };
     let marker = format!("\n... [输出已截断，共 {total} 字节{hint}]");
@@ -528,11 +565,22 @@ mod tests {
         assert!(!registry.is_read_only("write_file"));
         assert!(!registry.is_read_only("exec_command"));
         assert!(!registry.is_read_only("nope"));
+        let subset = registry.read_only_subset();
+        assert_eq!(subset.names(), vec!["read_file", "search", "skill"]);
     }
 
     #[test]
-    fn brief_args_summarizes_path() {
+    fn brief_args_summarizes_path_and_subagent_tasks() {
         assert!(args_brief(&json!({"path": "src/main.rs"})).contains("path=src/main.rs"));
+        let brief = args_brief(&json!({
+            "tasks": [
+                {"title": "模块 A", "prompt": "查 A"},
+                {"prompt": "查 B 的入口\n详细..."}
+            ]
+        }));
+        assert!(brief.contains("tasks=2"), "{brief}");
+        assert!(brief.contains("模块 A"), "{brief}");
+        assert!(brief.contains("查 B 的入口"), "{brief}");
     }
 
     #[test]

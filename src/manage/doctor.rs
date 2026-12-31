@@ -328,7 +328,10 @@ pub async fn run(args: DoctorArgs, workdir: &Path) -> Result<()> {
     r.item(
         Level::Ok,
         "内置工具",
-        &format!("{} 个已注册", registry.names().len()),
+        &format!(
+            "{} 个核心已注册（另含 subagent 只读研究编排）",
+            registry.names().len()
+        ),
     );
 
     if let Some(cfg) = &cfg_opt {

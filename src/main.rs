@@ -519,11 +519,12 @@ async fn build_agent(
     config: &Arc<Config>,
     approver: Arc<dyn Approver>,
 ) -> Result<(Agent, Vec<String>)> {
-    let provider = llm::build_provider(config)?;
+    let provider: Arc<dyn llm::LlmProvider> = Arc::from(llm::build_provider(config)?);
     let mut registry = Registry::new();
     register_builtin_tools(&mut registry);
     let tool_ctx = ToolContext::new(config.clone(), approver);
     let mut notes = mcp::connect_all(&config.mcp, &mut registry).await;
+    tools::subagent::register(&mut registry, provider.clone());
     for warning in tool_ctx.skills.warnings() {
         log::warn("skills.warning", json!({ "message": warning }));
     }
@@ -538,7 +539,7 @@ async fn build_agent(
         }),
     );
     Ok((
-        Agent::new(provider, Arc::new(registry), tool_ctx, config.clone()),
+        Agent::new_shared(provider, Arc::new(registry), tool_ctx, config.clone()),
         notes,
     ))
 }
