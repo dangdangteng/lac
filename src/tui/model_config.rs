@@ -198,8 +198,7 @@ impl ModelConfigForm {
         } else {
             model
         };
-        self.context_window =
-            config::infer_context_window(draft.provider, model).to_string();
+        self.context_window = config::infer_context_window(draft.provider, model).to_string();
     }
 
     fn select_provider(&mut self, delta: i32) {

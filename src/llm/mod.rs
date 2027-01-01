@@ -3,6 +3,7 @@ pub mod ollama;
 pub mod openai;
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -12,7 +13,7 @@ use serde_json::Value;
 
 use crate::config::{Config, ProviderKind};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,6 +24,27 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Cached `approx_tokens` result (0 = unset). Context counters rescan the
+    /// whole history many times per turn; caching per message makes repeat scans
+    /// O(message count) instead of O(history bytes).
+    #[serde(skip)]
+    tokens_cache: std::sync::atomic::AtomicUsize,
+}
+
+impl Clone for Message {
+    fn clone(&self) -> Self {
+        use std::sync::atomic::Ordering;
+        Self {
+            role: self.role.clone(),
+            content: self.content.clone(),
+            tool_calls: self.tool_calls.clone(),
+            tool_call_id: self.tool_call_id.clone(),
+            name: self.name.clone(),
+            tokens_cache: std::sync::atomic::AtomicUsize::new(
+                self.tokens_cache.load(Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 /// Token estimate for one text field: ASCII at 4 bytes/token, other bytes
@@ -38,6 +60,70 @@ pub fn approx_text_tokens(text: &str) -> usize {
     text_tokens(text)
 }
 
+/// Marker prefix for one-shot tail hints (`append_tail_note`): budget notes,
+/// soft context warnings, the final-turn nudge and failure hand-offs.
+///
+/// Such hints are meant for the *current* request only. They stay in the
+/// in-memory history so the cached prefix does not change mid-turn, but they
+/// are stripped before persisting (and when resuming) — otherwise a resumed
+/// session replays them as if the user or the tool had said them. The leading
+/// U+2063 invisible separator makes the marker practically collision-free
+/// with real file/command output.
+pub const TRANSIENT_NOTE_MARKER: &str = "\n\n\u{2063}[系统提示] ";
+
+/// Pre-1.0.26 hints were appended as plain `\n\n[系统提示] <known lead>`.
+/// They may already sit in stored sessions; strip them on resume.
+const LEGACY_TRANSIENT_PREFIXES: &[&str] = &[
+    "\n\n[系统提示] 本任务剩余",
+    "\n\n[系统提示] 这是最后一轮",
+    "\n\n[系统提示] 上下文已用约",
+    "\n\n[系统提示] 已达到最大推理轮次",
+];
+
+impl Message {
+    /// Trims one-shot tail hints from `content` in place (see
+    /// [`TRANSIENT_NOTE_MARKER`]). Returns true when anything was removed.
+    pub fn strip_transient(&mut self) -> bool {
+        let Some(content) = self.content.as_mut() else {
+            return false;
+        };
+        let mut cut: Option<usize> = content.find(TRANSIENT_NOTE_MARKER);
+        for prefix in LEGACY_TRANSIENT_PREFIXES {
+            if let Some(pos) = content.find(prefix) {
+                cut = Some(cut.map_or(pos, |c| c.min(pos)));
+            }
+        }
+        match cut {
+            Some(pos) => {
+                content.truncate(pos);
+                self.invalidate_tokens();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Call whenever fields affecting [`Message::approx_tokens`] are mutated in place.
+    pub fn invalidate_tokens(&self) {
+        self.tokens_cache
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Clone of `messages` with all one-shot tail hints stripped, for persistence.
+/// System messages are dropped by the caller as before.
+pub fn persistable_messages(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| {
+            let mut copy = m.clone();
+            copy.strip_transient();
+            copy
+        })
+        .collect()
+}
+
 impl Message {
     pub fn system(text: impl Into<String>) -> Self {
         Self {
@@ -46,6 +132,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            tokens_cache: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -56,6 +143,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            tokens_cache: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -66,6 +154,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             name: None,
+            tokens_cache: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -76,6 +165,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: Some(id.into()),
             name: None,
+            tokens_cache: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -85,6 +175,10 @@ impl Message {
     /// every turn, and serializing the whole history to JSON just to measure
     /// its length was a hot-path allocation sink.
     pub fn approx_tokens(&self) -> usize {
+        let cached = self.tokens_cache.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
         let mut tokens = 8 + text_tokens(&self.role);
         if let Some(c) = &self.content {
             tokens += 3 + text_tokens(c);
@@ -104,7 +198,10 @@ impl Message {
                     + text_tokens(&call.function.arguments);
             }
         }
-        tokens.max(1)
+        let tokens = tokens.max(1);
+        self.tokens_cache
+            .store(tokens, std::sync::atomic::Ordering::Relaxed);
+        tokens
     }
 }
 
@@ -114,6 +211,19 @@ pub struct ToolCall {
     #[serde(rename = "type", default = "default_call_type")]
     pub call_type: String,
     pub function: FunctionCall,
+    /// Parsed `function.arguments` cached across requests: Anthropic's body
+    /// builder needs an object `input` on every turn, and context folding also
+    /// inspects arguments. Malformed JSON caches as `{}` (matching prior behavior).
+    #[serde(skip, default)]
+    pub parsed_args: std::sync::Arc<std::sync::OnceLock<Value>>,
+}
+
+impl ToolCall {
+    pub fn parsed_arguments(&self) -> &Value {
+        self.parsed_args.get_or_init(|| {
+            serde_json::from_str(&self.function.arguments).unwrap_or_else(|_| serde_json::json!({}))
+        })
+    }
 }
 
 fn default_call_type() -> String {
@@ -213,6 +323,70 @@ pub trait LlmProvider: Send + Sync {
     /// (so its prompt cache is reused) and to attribute requests. Providers that
     /// do not use affinity headers keep the default no-op.
     fn set_session(&self, _session: &str) {}
+
+    /// Returns a provider handle whose affinity headers use a *derived* scope
+    /// (e.g. `<parent>-sub<scope>`), or `None` when the provider has no
+    /// affinity state worth isolating. Subagents call this so their different
+    /// prompt prefix does not share (and evict) the parent's cache channel.
+    fn scoped(&self, _scope: &str) -> Option<Arc<dyn LlmProvider>> {
+        None
+    }
+}
+
+/// Per-`provider/model` calibration factor mapping the local token estimate to
+/// the provider's reported prompt tokens. Thresholds (default 65% / 80%, set
+/// through `[compact]`) were driven by
+/// the heuristic alone: over-estimating folds/summarizes early (irreversible
+/// cache invalidation), under-estimating hits the window before compacting.
+/// An exponential moving average over observed `prompt_tokens / estimate`
+/// ratios keeps the estimate aligned with reality. Process-local: a fresh
+/// process starts at 1.0 and re-learns within a couple of requests.
+#[derive(Debug, Default)]
+pub struct TokenCalibration {
+    ratios: std::sync::Mutex<std::collections::HashMap<String, (f64, u32)>>,
+}
+
+impl TokenCalibration {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one observation `actual = prompt_tokens`, `estimated = local
+    /// estimate` for `key` (`"provider/model"`). Returns the updated factor.
+    pub fn observe(&self, key: &str, estimated: usize, actual: u64) -> f64 {
+        if estimated == 0 || actual == 0 {
+            return 1.0;
+        }
+        // Clamp single observations so one odd response cannot swing it wildly.
+        let ratio = (actual as f64 / estimated as f64).clamp(0.3, 3.0);
+        let Ok(mut map) = self.ratios.lock() else {
+            return 1.0;
+        };
+        let entry = map.entry(key.to_string()).or_insert((ratio, 0));
+        if entry.1 == 0 {
+            entry.0 = ratio;
+        } else {
+            entry.0 = entry.0 * 0.7 + ratio * 0.3;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        clamp_factor(entry.0)
+    }
+
+    /// Current factor for `key`; 1.0 until at least two samples agree it
+    /// differs from 1.0 (one sample could be a stray cache/provider quirk).
+    pub fn factor(&self, key: &str) -> f64 {
+        let Ok(map) = self.ratios.lock() else {
+            return 1.0;
+        };
+        match map.get(key) {
+            Some((ratio, samples)) if *samples >= 2 => clamp_factor(*ratio),
+            _ => 1.0,
+        }
+    }
+}
+
+fn clamp_factor(ratio: f64) -> f64 {
+    ratio.clamp(0.5, 2.0)
 }
 
 pub fn build_provider(config: &Config) -> Result<Box<dyn LlmProvider>> {
@@ -275,17 +449,17 @@ pub fn build_provider(config: &Config) -> Result<Box<dyn LlmProvider>> {
             // Accept Magpie-style `magpie/<model>` aliases as well as raw ids.
             let model = model.strip_prefix("magpie/").unwrap_or(&model).to_string();
             Ok(Box::new(
-                openai::OpenAiProvider::with_headers(
+                openai::OpenAiProvider::with_headers_and_idle_timeout(
                     base_url,
                     key,
                     model,
                     config.max_output_tokens,
                     config.temperature,
                     &MAGPIE_CALLER_HEADERS,
+                    config.stream_idle_timeout_secs,
                 )
                 .with_session_affinity()
-                .with_instance(config.instance.as_deref().unwrap_or(""))
-                .with_idle_timeout(config.stream_idle_timeout_secs),
+                .with_instance(config.instance.as_deref().unwrap_or("")),
             ))
         }
     }
@@ -482,6 +656,7 @@ impl ToolCallAccumulator {
                 },
                 call_type: "function".into(),
                 function: FunctionCall { name, arguments },
+                parsed_args: Default::default(),
             })
             .collect()
     }
@@ -581,6 +756,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn message_approx_tokens_cache_invalidates_on_strip_transient() {
+        let mut msg = Message::user(format!("问题{TRANSIENT_NOTE_MARKER}临时提示"));
+        let before = msg.approx_tokens();
+        assert_eq!(msg.approx_tokens(), before);
+        assert!(msg.strip_transient());
+        assert!(msg.approx_tokens() < before);
+    }
+
+    #[test]
     fn line_buffer_reassembles_split_utf8_and_handles_crlf() {
         let mut buf = LineBuffer::new();
         let data = "data: 中文\n".as_bytes();
@@ -654,5 +838,28 @@ mod tests {
         let large = Message::user("x".repeat(4000));
         assert!(small.approx_tokens() >= 1);
         assert!(large.approx_tokens() > small.approx_tokens() + 900);
+    }
+
+    #[test]
+    fn token_calibration_learns_from_reported_usage() {
+        let c = TokenCalibration::new();
+        assert_eq!(c.factor("openai/m"), 1.0);
+        // One sample is not enough to move the factor.
+        c.observe("openai/m", 100, 150);
+        assert_eq!(c.factor("openai/m"), 1.0);
+        c.observe("openai/m", 100, 150);
+        let f = c.factor("openai/m");
+        assert!(f > 1.3 && f < 1.6, "factor {f}");
+        // Other providers/models are independent.
+        assert_eq!(c.factor("anthropic/claude"), 1.0);
+        // Missing usage never moves the estimate.
+        assert_eq!(c.observe("openai/m", 0, 100), 1.0);
+        assert_eq!(c.observe("openai/m", 100, 0), 1.0);
+        // Insane ratios are clamped to the supported range.
+        let c2 = TokenCalibration::new();
+        for _ in 0..10 {
+            c2.observe("p/m", 100, 1_000_000);
+        }
+        assert!(c2.factor("p/m") <= 2.0);
     }
 }

@@ -136,6 +136,16 @@ fn next_selectable_index(items: &[DisplayItem], current: usize, forward: bool) -
     None
 }
 
+/// Cached display lines for one `(width, selected)` state. Rebuilt only when
+/// items change, the selection changes, or the terminal is resized; `draw`
+/// then clones just the visible viewport instead of re-wrapping all history.
+struct LineCache {
+    width: usize,
+    selected: usize,
+    lines: Vec<Line<'static>>,
+    starts: Vec<usize>,
+}
+
 struct TuiApp {
     config: Arc<crate::config::Config>,
     agent: Agent,
@@ -154,10 +164,11 @@ struct TuiApp {
     focus: Focus,
     selected: usize,
     context_stats: ContextStats,
-    scroll: u16,
-    max_scroll: u16,
-    item_starts: Vec<u16>,
-    viewport_height: u16,
+    scroll: usize,
+    max_scroll: usize,
+    viewport_height: usize,
+    line_cache: Option<LineCache>,
+    lines_dirty: bool,
     stick_bottom: bool,
     reveal_selected: bool,
     running: bool,
@@ -203,8 +214,9 @@ impl TuiApp {
             context_stats,
             scroll: 0,
             max_scroll: 0,
-            item_starts: Vec::new(),
             viewport_height: 10,
+            line_cache: None,
+            lines_dirty: true,
             stick_bottom: true,
             reveal_selected: false,
             running: false,
@@ -223,13 +235,24 @@ impl TuiApp {
         app
     }
 
+    /// All mutations of `items` go through here so the rendered line cache is
+    /// invalidated exactly once per change without touching callers.
+    fn items_mut(&mut self) -> &mut Vec<DisplayItem> {
+        self.lines_dirty = true;
+        &mut self.items
+    }
+
     fn push_notice(&mut self, text: impl Into<String>) {
-        self.items.push(DisplayItem::Notice(text.into()));
+        self.items_mut().push(DisplayItem::Notice(text.into()));
         self.select_latest();
     }
 
     fn select_latest(&mut self) {
-        self.selected = self.items.len().saturating_sub(1);
+        let next = self.items.len().saturating_sub(1);
+        if self.selected != next {
+            self.selected = next;
+            self.lines_dirty = true;
+        }
         self.reveal_selected = false;
     }
 
@@ -240,7 +263,8 @@ impl TuiApp {
             match m.role.as_str() {
                 "user" => {
                     if let Some(content) = m.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                        self.items.push(DisplayItem::User(content.to_string()));
+                        self.items_mut()
+                            .push(DisplayItem::User(content.to_string()));
                     }
                 }
                 "assistant" => {
@@ -252,7 +276,7 @@ impl TuiApp {
                         }
                     }
                     if let Some(content) = m.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                        self.items.push(DisplayItem::Assistant {
+                        self.items_mut().push(DisplayItem::Assistant {
                             text: content.to_string(),
                             lines: Vec::new(),
                             dirty: true,
@@ -266,7 +290,7 @@ impl TuiApp {
                         .unwrap_or_else(|| ("tool".to_string(), Value::Null));
                     let output = m.content.clone().unwrap_or_default();
                     let is_error = output.starts_with("Error:");
-                    self.items.push(DisplayItem::Tool {
+                    self.items_mut().push(DisplayItem::Tool {
                         id,
                         name,
                         args_brief: args_brief(&args),
@@ -283,7 +307,7 @@ impl TuiApp {
 
     /// Resolve tool cards stuck in the running state after an error/interrupt.
     fn settle_running_tools(&mut self, reason: &str) {
-        for item in &mut self.items {
+        for item in self.items_mut().iter_mut() {
             if let DisplayItem::Tool {
                 output, is_error, ..
             } = item
@@ -300,11 +324,13 @@ impl TuiApp {
         match ev {
             UiEvent::Agent(agent_ev) => match agent_ev {
                 AgentEvent::ThinkingDelta(delta) => {
-                    if let Some(DisplayItem::Thinking { text, dirty, .. }) = self.items.last_mut() {
+                    if let Some(DisplayItem::Thinking { text, dirty, .. }) =
+                        self.items_mut().last_mut()
+                    {
                         text.push_str(&delta);
                         *dirty = true;
                     } else {
-                        self.items.push(DisplayItem::Thinking {
+                        self.items_mut().push(DisplayItem::Thinking {
                             text: delta,
                             lines: Vec::new(),
                             dirty: true,
@@ -315,12 +341,13 @@ impl TuiApp {
                 }
                 AgentEvent::TextDelta(delta) => {
                     self.context_stats.message_tokens += crate::llm::approx_text_tokens(&delta);
-                    if let Some(DisplayItem::Assistant { text, dirty, .. }) = self.items.last_mut()
+                    if let Some(DisplayItem::Assistant { text, dirty, .. }) =
+                        self.items_mut().last_mut()
                     {
                         text.push_str(&delta);
                         *dirty = true;
                     } else {
-                        self.items.push(DisplayItem::Assistant {
+                        self.items_mut().push(DisplayItem::Assistant {
                             text: delta,
                             lines: Vec::new(),
                             dirty: true,
@@ -333,7 +360,7 @@ impl TuiApp {
                     name,
                     args_brief,
                 } => {
-                    self.items.push(DisplayItem::Tool {
+                    self.items_mut().push(DisplayItem::Tool {
                         id,
                         name,
                         args_brief,
@@ -359,7 +386,7 @@ impl TuiApp {
                             output: slot,
                             is_error: err,
                             ..
-                        } = &mut self.items[pos]
+                        } = &mut self.items_mut()[pos]
                         {
                             // Move the output into the item instead of cloning it:
                             // tool outputs can be up to max_tool_output_bytes each.
@@ -472,10 +499,10 @@ impl TuiApp {
             match outcome {
                 Ok(Some(lines)) => {
                     if let Some(msgs) = snapshot {
-                        self.items.clear();
+                        self.items_mut().clear();
                         self.restore_items(&msgs);
                     } else if crate::slash_clears_context(&text) {
-                        self.items.clear();
+                        self.items_mut().clear();
                     }
                     for line in lines {
                         self.push_notice(line);
@@ -503,7 +530,7 @@ impl TuiApp {
                 "source": "tui",
             }),
         );
-        self.items.push(DisplayItem::User(text.clone()));
+        self.items_mut().push(DisplayItem::User(text.clone()));
         self.select_latest();
         self.stick_bottom = true;
         self.running = true;
@@ -757,7 +784,10 @@ impl TuiApp {
     }
 
     fn select_index(&mut self, next: usize) {
-        self.selected = next;
+        if self.selected != next {
+            self.selected = next;
+            self.lines_dirty = true;
+        }
         self.stick_bottom = false;
         self.reveal_selected = true;
     }
@@ -777,7 +807,8 @@ impl TuiApp {
     }
 
     fn toggle_selected_fold(&mut self) {
-        match self.items.get_mut(self.selected) {
+        let selected = self.selected;
+        match self.items_mut().get_mut(selected) {
             Some(DisplayItem::Tool { collapsed, .. })
             | Some(DisplayItem::Thinking { collapsed, .. }) => {
                 *collapsed = !*collapsed;
@@ -798,7 +829,7 @@ impl TuiApp {
                     _ => None,
                 })
                 .all(|c| c);
-        for item in &mut self.items {
+        for item in self.items_mut().iter_mut() {
             match item {
                 DisplayItem::Tool { collapsed, .. } | DisplayItem::Thinking { collapsed, .. } => {
                     *collapsed = !all_collapsed
@@ -820,169 +851,202 @@ impl TuiApp {
             self.max_scroll
         } else {
             self.scroll.min(self.max_scroll)
-        } as i32;
-        let next = (current + delta).clamp(0, self.max_scroll as i32) as u16;
+        } as i64;
+        let next = (current + delta as i64).clamp(0, self.max_scroll as i64) as usize;
         self.scroll = next;
         self.stick_bottom = next >= self.max_scroll;
         self.reveal_selected = false;
     }
 
-    fn build_lines(&mut self, width: usize) -> (Vec<Line<'static>>, Vec<u16>) {
-        let mut lines = Vec::new();
-        let mut starts = Vec::new();
-        let focus = self.focus;
-        let selected_idx = self.selected;
-        for (idx, item) in self.items.iter_mut().enumerate() {
-            starts.push(lines.len().min(u16::MAX as usize) as u16);
-            let selected = focus == Focus::Messages && idx == selected_idx;
-            let sel_bg = if selected {
-                Color::Rgb(52, 58, 72)
-            } else {
-                Color::Reset
-            };
-            let mut item_lines: Vec<Line<'static>> = Vec::new();
-            match item {
-                DisplayItem::User(text) => {
-                    for (i, part) in text.split('\n').enumerate() {
-                        let prefix = if i == 0 { "❯ " } else { "  " };
-                        item_lines.push(Line::from(vec![
-                            Span::styled(
-                                prefix,
-                                Style::default()
-                                    .fg(Color::Green)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                part.to_string(),
-                                Style::default().bg(sel_bg).add_modifier(Modifier::BOLD),
-                            ),
-                        ]));
-                    }
-                }
-                DisplayItem::Thinking {
-                    text,
-                    lines: th,
-                    dirty,
-                    collapsed,
-                } => {
-                    if *dirty {
-                        let mut rendered = self.renderer.render_thinking(text);
-                        for line in &mut rendered {
-                            line.spans.insert(
-                                0,
-                                Span::styled("  ", Style::default().fg(THINKING_COLOR)),
-                            );
-                        }
-                        *th = rendered;
-                        *dirty = false;
-                    }
-                    let marker = if *collapsed { "▸" } else { "▾" };
-                    let chars = text.chars().count();
-                    let header = if *collapsed {
-                        let preview: String = text.chars().take(60).collect();
-                        format!("{marker} ✎ 思考 ({chars} 字) {preview}… · Enter 展开")
-                    } else {
-                        format!("{marker} ✎ 思考 ({chars} 字) · Enter 折叠")
-                    };
-                    item_lines.push(Line::from(Span::styled(
-                        header,
-                        Style::default()
-                            .fg(THINKING_COLOR)
-                            .bg(sel_bg)
-                            .add_modifier(Modifier::ITALIC | Modifier::BOLD),
-                    )));
-                    if !*collapsed {
-                        item_lines.extend(th.iter().cloned());
-                    }
-                }
-                DisplayItem::Assistant {
-                    text,
-                    lines: md,
-                    dirty,
-                } => {
-                    if *dirty {
-                        *md = self.renderer.render(text);
-                        *dirty = false;
-                    }
-                    item_lines.push(Line::from(Span::styled(
-                        "● lac",
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                    item_lines.extend(md.iter().cloned());
-                }
-                DisplayItem::Tool {
-                    name,
-                    args_brief,
-                    output,
-                    is_error,
-                    collapsed,
-                    ..
-                } => {
-                    let status = if *is_error {
-                        ("失败", Color::Red)
-                    } else if output == RUNNING_PLACEHOLDER {
-                        ("运行中", Color::Yellow)
-                    } else {
-                        ("完成", Color::Green)
-                    };
-                    let marker = if *collapsed { "▸" } else { "▾" };
-                    let mut spans = vec![
+    fn build_lines(&mut self, width: usize) -> LineCache {
+        let (lines, starts) = render_display_lines(
+            &mut self.items,
+            &self.renderer,
+            self.focus,
+            self.selected,
+            width,
+        );
+        LineCache {
+            width,
+            selected: self.selected,
+            lines,
+            starts,
+        }
+    }
+
+    fn ensure_lines(&mut self, width: usize) -> &LineCache {
+        let stale = self
+            .line_cache
+            .as_ref()
+            .is_some_and(|c| c.width != width || c.selected != self.selected);
+        if self.lines_dirty || stale || self.line_cache.is_none() {
+            let cache = self.build_lines(width);
+            self.line_cache = Some(cache);
+            self.lines_dirty = false;
+        }
+        self.line_cache.as_ref().expect("line cache initialized")
+    }
+}
+
+fn render_display_lines(
+    items: &mut [DisplayItem],
+    renderer: &MarkdownRenderer,
+    focus: Focus,
+    selected_idx: usize,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<usize>) {
+    let mut lines = Vec::new();
+    let mut starts = Vec::new();
+    for (idx, item) in items.iter_mut().enumerate() {
+        starts.push(lines.len());
+        let selected = focus == Focus::Messages && idx == selected_idx;
+        let sel_bg = if selected {
+            Color::Rgb(52, 58, 72)
+        } else {
+            Color::Reset
+        };
+        let mut item_lines: Vec<Line<'static>> = Vec::new();
+        match item {
+            DisplayItem::User(text) => {
+                for (i, part) in text.split('\n').enumerate() {
+                    let prefix = if i == 0 { "❯ " } else { "  " };
+                    item_lines.push(Line::from(vec![
                         Span::styled(
-                            format!("{marker} {name}({args_brief})"),
+                            prefix,
                             Style::default()
-                                .fg(Color::Cyan)
-                                .bg(sel_bg)
+                                .fg(Color::Green)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!("  [{}]", status.0),
-                            Style::default().fg(status.1).bg(sel_bg),
+                            part.to_string(),
+                            Style::default().bg(sel_bg).add_modifier(Modifier::BOLD),
                         ),
-                    ];
-                    if *collapsed {
-                        spans.push(Span::styled(
-                            "  · Enter 展开",
-                            Style::default().fg(Color::DarkGray).bg(sel_bg),
-                        ));
+                    ]));
+                }
+            }
+            DisplayItem::Thinking {
+                text,
+                lines: th,
+                dirty,
+                collapsed,
+            } => {
+                if *dirty {
+                    let mut rendered = renderer.render_thinking(text);
+                    for line in &mut rendered {
+                        line.spans
+                            .insert(0, Span::styled("  ", Style::default().fg(THINKING_COLOR)));
                     }
-                    item_lines.push(Line::from(spans));
-                    if !*collapsed {
-                        let color = if *is_error { Color::Red } else { Color::Gray };
-                        let mut total = 0usize;
-                        for l in output.lines() {
-                            total += 1;
-                            if total <= 200 {
-                                item_lines.push(Line::from(Span::styled(
-                                    format!("    {l}"),
-                                    Style::default().fg(color),
-                                )));
-                            }
-                        }
-                        if total > 200 {
+                    *th = rendered;
+                    *dirty = false;
+                }
+                let marker = if *collapsed { "▸" } else { "▾" };
+                let chars = text.chars().count();
+                let header = if *collapsed {
+                    let preview: String = text.chars().take(60).collect();
+                    format!("{marker} ✎ 思考 ({chars} 字) {preview}… · Enter 展开")
+                } else {
+                    format!("{marker} ✎ 思考 ({chars} 字) · Enter 折叠")
+                };
+                item_lines.push(Line::from(Span::styled(
+                    header,
+                    Style::default()
+                        .fg(THINKING_COLOR)
+                        .bg(sel_bg)
+                        .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+                )));
+                if !*collapsed {
+                    item_lines.extend(th.iter().cloned());
+                }
+            }
+            DisplayItem::Assistant {
+                text,
+                lines: md,
+                dirty,
+            } => {
+                if *dirty {
+                    *md = renderer.render(text);
+                    *dirty = false;
+                }
+                item_lines.push(Line::from(Span::styled(
+                    "● lac",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                item_lines.extend(md.iter().cloned());
+            }
+            DisplayItem::Tool {
+                name,
+                args_brief,
+                output,
+                is_error,
+                collapsed,
+                ..
+            } => {
+                let status = if *is_error {
+                    ("失败", Color::Red)
+                } else if output == RUNNING_PLACEHOLDER {
+                    ("运行中", Color::Yellow)
+                } else {
+                    ("完成", Color::Green)
+                };
+                let marker = if *collapsed { "▸" } else { "▾" };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{marker} {name}({args_brief})"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .bg(sel_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  [{}]", status.0),
+                        Style::default().fg(status.1).bg(sel_bg),
+                    ),
+                ];
+                if *collapsed {
+                    spans.push(Span::styled(
+                        "  · Enter 展开",
+                        Style::default().fg(Color::DarkGray).bg(sel_bg),
+                    ));
+                }
+                item_lines.push(Line::from(spans));
+                if !*collapsed {
+                    let color = if *is_error { Color::Red } else { Color::Gray };
+                    let mut total = 0usize;
+                    for l in output.lines() {
+                        total += 1;
+                        if total <= 200 {
                             item_lines.push(Line::from(Span::styled(
-                                "    ... [输出过长，仅展示前 200 行]",
-                                Style::default().fg(Color::DarkGray),
+                                format!("    {l}"),
+                                Style::default().fg(color),
                             )));
                         }
                     }
-                }
-                DisplayItem::Notice(text) => {
-                    item_lines.push(Line::from(Span::styled(
-                        format!("• {text}"),
-                        Style::default().fg(Color::Yellow).bg(sel_bg),
-                    )));
+                    if total > 200 {
+                        item_lines.push(Line::from(Span::styled(
+                            "    ... [输出过长，仅展示前 200 行]",
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
                 }
             }
-            for line in item_lines {
-                push_wrapped_line(&mut lines, line, width);
+            DisplayItem::Notice(text) => {
+                item_lines.push(Line::from(Span::styled(
+                    format!("• {text}"),
+                    Style::default().fg(Color::Yellow).bg(sel_bg),
+                )));
             }
-            lines.push(Line::default());
         }
-        (lines, starts)
+        for line in item_lines {
+            push_wrapped_line(&mut lines, line, width);
+        }
+        lines.push(Line::default());
     }
+    (lines, starts)
+}
 
+impl TuiApp {
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1022,7 +1086,10 @@ impl TuiApp {
             .add_modifier(Modifier::BOLD);
         let context_label = context_header_label(&self.context_stats);
         let context_style = Style::default()
-            .fg(context_usage_color(self.context_stats.percent()))
+            .fg(context_usage_color(
+                self.context_stats.percent(),
+                &self.context_stats.compact,
+            ))
             .add_modifier(Modifier::BOLD);
         let header = Line::from(vec![
             Span::styled(
@@ -1040,20 +1107,25 @@ impl TuiApp {
         ]);
         frame.render_widget(Paragraph::new(header), chunks[0]);
 
-        let (lines, starts) = self.build_lines(chunks[1].width as usize);
-        self.item_starts = starts;
-        self.viewport_height = chunks[1].height.saturating_sub(1);
-        let total_lines = lines.len().min(u16::MAX as usize) as u16;
+        let width = chunks[1].width as usize;
+        self.viewport_height = chunks[1].height.saturating_sub(1) as usize;
+        let selected = self.selected;
+        let (total_lines, sel_start) = {
+            let cache = self.ensure_lines(width);
+            (cache.lines.len(), cache.starts.get(selected).copied())
+        };
         self.max_scroll = total_lines.saturating_sub(self.viewport_height);
         if self.stick_bottom {
             self.scroll = self.max_scroll;
         } else {
-            if self.reveal_selected && !self.item_starts.is_empty() {
-                let sel_start = self.item_starts[self.selected.min(self.item_starts.len() - 1)];
-                if sel_start < self.scroll {
-                    self.scroll = sel_start;
-                } else if sel_start >= self.scroll.saturating_add(self.viewport_height) {
-                    self.scroll = sel_start.saturating_sub(self.viewport_height.saturating_sub(2));
+            if self.reveal_selected {
+                if let Some(sel_start) = sel_start {
+                    if sel_start < self.scroll {
+                        self.scroll = sel_start;
+                    } else if sel_start >= self.scroll.saturating_add(self.viewport_height) {
+                        self.scroll =
+                            sel_start.saturating_sub(self.viewport_height.saturating_sub(2));
+                    }
                 }
             }
             self.scroll = self.scroll.min(self.max_scroll);
@@ -1074,11 +1146,13 @@ impl TuiApp {
         } else {
             format!(" {focus_title} ")
         };
+        // Lines are already wrapped to `width` by `push_wrapped_line`; slice the
+        // visible viewport (usize, no u16 cap) and avoid Paragraph's second wrap.
+        let from = self.scroll.min(total_lines);
+        let to = from.saturating_add(self.viewport_height).min(total_lines);
+        let visible = self.ensure_lines(width).lines[from..to].to_vec();
         frame.render_widget(
-            Paragraph::new(lines)
-                .block(Block::default().borders(Borders::TOP).title(title))
-                .scroll((self.scroll, 0))
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(visible).block(Block::default().borders(Borders::TOP).title(title)),
             chunks[1],
         );
 
@@ -1269,22 +1343,26 @@ fn push_wrapped_line(out: &mut Vec<Line<'static>>, line: Line<'static>, width: u
 fn context_header_label(stats: &ContextStats) -> String {
     let label = format!(
         "上下文:{}/{} ({:.1}%)",
-        format_token_count(stats.message_tokens),
+        format_token_count(stats.used()),
         format_token_count(stats.window),
-        stats.conversation_percent()
+        stats.percent()
     );
     let fixed = stats.fixed_tokens();
-    if fixed > 0 {
+    let mut label = if fixed > 0 {
         format!("{label} · 固定{}", format_token_count(fixed))
     } else {
         label
+    };
+    if !stats.compact.enabled {
+        label.push_str(" · 压缩:关");
     }
+    label
 }
 
-fn context_usage_color(percent: f64) -> Color {
-    if percent >= 80.0 {
+fn context_usage_color(percent: f64, compact: &crate::config::CompactConfig) -> Color {
+    if percent >= compact.hard_ratio * 100.0 {
         Color::Red
-    } else if percent >= 65.0 {
+    } else if percent >= compact.soft_ratio * 100.0 {
         Color::Yellow
     } else {
         Color::Cyan
@@ -1299,10 +1377,11 @@ fn display_width(chars: &[char]) -> usize {
 }
 
 fn persist_new(store: &SessionStore, session_id: &str, messages: &[Message], before: usize) {
-    if let Err(err) = store.append_messages(
-        session_id,
-        messages.iter().skip(before).filter(|m| m.role != "system"),
-    ) {
+    // One-shot tail hints are session-transient: strip them before writing so a
+    // resumed conversation does not replay them as user/tool text.
+    let start = before.min(messages.len());
+    let persistable = crate::llm::persistable_messages(&messages[start..]);
+    if let Err(err) = store.append_messages(session_id, persistable.iter()) {
         crate::log::error_anyhow(
             "session.append_error",
             &err,
@@ -1488,10 +1567,11 @@ mod tests {
             tools_tokens: 2_000,
             message_tokens: 10_000,
             message_count: 3,
+            compact: Default::default(),
         };
         assert_eq!(
             context_header_label(&stats),
-            "上下文:10k/128k (7.8%) · 固定6k"
+            "上下文:16k/128k (12.5%) · 固定6k"
         );
         let cleared = ContextStats {
             message_tokens: 0,
@@ -1500,11 +1580,32 @@ mod tests {
         };
         assert_eq!(
             context_header_label(&cleared),
-            "上下文:0/128k (0.0%) · 固定6k"
+            "上下文:6k/128k (4.7%) · 固定6k"
         );
-        assert_eq!(context_usage_color(12.5), Color::Cyan);
-        assert_eq!(context_usage_color(65.0), Color::Yellow);
-        assert_eq!(context_usage_color(80.0), Color::Red);
+        let default = crate::config::CompactConfig::default();
+        assert_eq!(context_usage_color(12.5, &default), Color::Cyan);
+        assert_eq!(context_usage_color(65.0, &default), Color::Yellow);
+        assert_eq!(context_usage_color(80.0, &default), Color::Red);
+        let custom = crate::config::CompactConfig {
+            soft_ratio: 0.5,
+            hard_ratio: 0.7,
+            ..Default::default()
+        };
+        assert_eq!(context_usage_color(55.0, &custom), Color::Yellow);
+        assert_eq!(context_usage_color(70.0, &custom), Color::Red);
+        let disabled = crate::config::CompactConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let off = ContextStats {
+            compact: disabled,
+            ..cleared
+        };
+        assert!(
+            context_header_label(&off).ends_with(" · 压缩:关"),
+            "{}",
+            context_header_label(&off)
+        );
     }
 
     #[test]
@@ -1524,11 +1625,7 @@ mod tests {
             .all(|s| s.style == style));
 
         let mut wide = Vec::new();
-        push_wrapped_line(
-            &mut wide,
-            Line::from(Span::raw("中文测试")),
-            4,
-        );
+        push_wrapped_line(&mut wide, Line::from(Span::raw("中文测试")), 4);
         let wide_texts: Vec<String> = wide
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -1539,6 +1636,18 @@ mod tests {
         push_wrapped_line(&mut blank, Line::default(), 10);
         assert_eq!(blank.len(), 1);
         assert!(blank[0].spans.is_empty());
+    }
+
+    #[test]
+    fn render_lines_uses_usize_offsets_beyond_u16_max() {
+        let mut items: Vec<DisplayItem> = (0..33_000)
+            .map(|_| DisplayItem::Notice("x".into()))
+            .collect();
+        let (lines, starts) =
+            render_display_lines(&mut items, &MarkdownRenderer::new(), Focus::Input, 0, 80);
+        assert!(lines.len() > u16::MAX as usize);
+        assert_eq!(starts.len(), items.len());
+        assert!(starts[items.len() - 1] > u16::MAX as usize);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use futures::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 
 use super::{
     error_message, function_tool_payloads, read_error, retry_stream_after, send_with_retry,
@@ -72,8 +73,32 @@ impl OpenAiProvider {
         temperature: Option<f32>,
         headers: &[(&'static str, &'static str)],
     ) -> Self {
+        Self::with_headers_and_idle_timeout(
+            base_url,
+            api_key,
+            model,
+            max_tokens,
+            temperature,
+            headers,
+            120,
+        )
+    }
+
+    /// Single-pass construction: avoids building one `reqwest::Client` only to
+    /// discard it in `with_idle_timeout` right after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_headers_and_idle_timeout(
+        base_url: String,
+        api_key: String,
+        model: String,
+        max_tokens: usize,
+        temperature: Option<f32>,
+        headers: &[(&'static str, &'static str)],
+        idle_timeout_secs: u64,
+    ) -> Self {
+        let idle_timeout_secs = idle_timeout_secs.max(1);
         Self {
-            client: super::http_client(120, headers),
+            client: super::http_client(idle_timeout_secs, headers),
             base_url,
             api_key,
             model,
@@ -83,7 +108,7 @@ impl OpenAiProvider {
             session: std::sync::RwLock::new(None),
             instance: None,
             headers: headers.to_vec(),
-            idle_timeout_secs: 120,
+            idle_timeout_secs,
         }
     }
 
@@ -168,6 +193,58 @@ impl OpenAiProvider {
     }
 }
 
+/// Borrowed SSE frame: only fields actually used are deserialized, and string
+/// payloads borrow straight from the line buffer (Cow only allocates when the
+/// provider escapes characters). Parsing a full `serde_json::Value` DOM per
+/// token was a major CPU/allocation hotspot on long streams.
+#[derive(Deserialize)]
+struct SseChunk<'a> {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default, borrow)]
+    choices: Vec<SseChoice<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseChoice<'a> {
+    #[serde(default, borrow)]
+    delta: SseDelta<'a>,
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+struct SseDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<SseToolCall<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct SseToolCall<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function: SseFunction<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct SseFunction<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<Cow<'a, str>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_sse_line(
     line: &str,
@@ -185,48 +262,47 @@ fn apply_sse_line(
     if data.is_empty() || data == "[DONE]" {
         return Ok(());
     }
-    let Ok(v) = serde_json::from_str::<Value>(data) else {
+    let Ok(chunk) = serde_json::from_str::<SseChunk<'_>>(data) else {
         return Ok(());
     };
-    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-        return Err(anyhow!("模型流返回错误：{}", error_message(err)));
+    if let Some(err) = chunk.error.filter(|e| !e.is_null()) {
+        return Err(anyhow!("模型流返回错误：{}", error_message(&err)));
     }
-    if let Some(u) = v.get("usage") {
-        *usage = parse_usage(u);
+    if let Some(u) = chunk.usage {
+        *usage = parse_usage(&u);
     }
-    if let Some(reason) = v["choices"][0]["finish_reason"].as_str() {
-        if !reason.is_empty() {
-            *stop_reason = Some(reason.to_string());
-        }
+    let Some(choice) = chunk.choices.into_iter().next() else {
+        return Ok(());
+    };
+    if let Some(reason) = choice.finish_reason.as_deref().filter(|r| !r.is_empty()) {
+        *stop_reason = Some(reason.to_string());
     }
-    let delta = &v["choices"][0]["delta"];
+    let delta = choice.delta;
     // Reasoning models (DeepSeek / OpenReasoning / OpenRouter) stream their
     // thinking under `reasoning_content` or `reasoning`. Keep it in its own
     // channel (never appended to `text`, never replayed as content, matching
     // pi's typed thinking block).
-    if let Some(t) = delta["reasoning_content"]
-        .as_str()
-        .or_else(|| delta["reasoning"].as_str())
+    if let Some(t) = delta
+        .reasoning_content
+        .as_deref()
+        .or(delta.reasoning.as_deref())
+        .filter(|t| !t.is_empty())
     {
-        if !t.is_empty() {
-            thinking.push_str(t);
-            on_delta(DeltaKind::Thinking, t);
-        }
+        thinking.push_str(t);
+        on_delta(DeltaKind::Thinking, t);
     }
-    if let Some(t) = delta["content"].as_str() {
-        if !t.is_empty() {
-            text.push_str(t);
-            on_delta(DeltaKind::Text, t);
-        }
+    if let Some(t) = delta.content.as_deref().filter(|t| !t.is_empty()) {
+        text.push_str(t);
+        on_delta(DeltaKind::Text, t);
     }
-    if let Some(calls) = delta["tool_calls"].as_array() {
+    if let Some(calls) = delta.tool_calls {
         for call in calls {
-            let idx = call["index"].as_u64().unwrap_or(0) as usize;
+            let idx = call.index.unwrap_or(0) as usize;
             acc.push(
                 idx,
-                call["id"].as_str(),
-                call["function"]["name"].as_str(),
-                call["function"]["arguments"].as_str(),
+                call.id.as_deref(),
+                call.function.name.as_deref(),
+                call.function.arguments.as_deref(),
             );
         }
     }
@@ -294,6 +370,7 @@ impl super::LlmProvider for OpenAiProvider {
                                             .unwrap_or("{}")
                                             .into(),
                                     },
+                                    parsed_args: Default::default(),
                                 })
                             })
                             .collect()
@@ -402,6 +479,48 @@ impl super::LlmProvider for OpenAiProvider {
             *slot = (!session.is_empty()).then(|| session.to_string());
         }
     }
+
+    fn scoped(&self, scope: &str) -> Option<std::sync::Arc<dyn super::LlmProvider>> {
+        let derived = self.derived_session(scope)?;
+        // Reuse the parent's reqwest::Client (cheap Arc clone): headers and
+        // idle timeout are identical, so subagents share the connection pool
+        // while `affinity` + derived session keep their upstream channel isolated.
+        let mut child = Self {
+            client: self.client.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            affinity: true,
+            session: std::sync::RwLock::new(None),
+            instance: self.instance.clone(),
+            headers: self.headers.clone(),
+            idle_timeout_secs: self.idle_timeout_secs,
+        };
+        if let Some(instance) = &self.instance {
+            child = child.with_instance(instance);
+        }
+        child.set_session(&derived);
+        Some(std::sync::Arc::new(child))
+    }
+}
+
+impl OpenAiProvider {
+    /// Affinity id for a derived scope (`<parent>-<scope>`), or `None` when
+    /// affinity is disabled or the scope is empty.
+    fn derived_session(&self, scope: &str) -> Option<String> {
+        if !self.affinity || scope.is_empty() {
+            return None;
+        }
+        let parent = self
+            .session
+            .read()
+            .ok()
+            .and_then(|s| s.clone())
+            .unwrap_or_else(|| "lac".to_string());
+        Some(format!("{parent}-{scope}"))
+    }
 }
 
 fn parse_usage(v: &Value) -> Usage {
@@ -421,6 +540,46 @@ fn parse_usage(v: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_sse_line_handles_escaped_text_usage_and_tool_calls() {
+        let mut usage = Usage::default();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut acc = ToolCallAccumulator::default();
+        let mut stop = None;
+        let mut deltas = Vec::new();
+        let mut cb = |kind, s: &str| deltas.push((kind, s.to_string()));
+        let mut feed = |line: &str| {
+            apply_sse_line(
+                line,
+                &mut usage,
+                &mut text,
+                &mut thinking,
+                &mut acc,
+                &mut stop,
+                &mut cb,
+            )
+            .unwrap();
+        };
+        feed(r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#);
+        feed(r#"data: {"choices":[{"delta":{"content":"a\"b\nc"}}]}"#);
+        feed(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens":5}}"#,
+        );
+        feed("data: [DONE]");
+        drop(cb);
+        assert_eq!(thinking, "think");
+        assert_eq!(text, "a\"b\nc");
+        assert_eq!(usage.prompt_tokens, 42);
+        assert_eq!(usage.cached_tokens, 10);
+        assert_eq!(stop.as_deref(), Some("tool_calls"));
+        assert_eq!(deltas.len(), 2);
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "read_file");
+    }
     use crate::llm::Message;
 
     #[test]
@@ -465,6 +624,29 @@ mod tests {
         // Clearing the id removes the headers again.
         p.set_session("");
         assert!(p.affinity_headers().is_empty());
+    }
+
+    #[test]
+    fn scoped_derives_an_isolated_affinity_id() {
+        use super::super::LlmProvider;
+        let plain =
+            OpenAiProvider::new("http://localhost".into(), "k".into(), "m".into(), 100, None);
+        assert!(plain.derived_session("sub0-0").is_none());
+        let p = plain.with_session_affinity();
+        // Unbound providers derive from the generic "lac" root.
+        assert_eq!(p.derived_session("sub0-0").as_deref(), Some("lac-sub0-0"));
+        p.set_session("20261230-125119-e76d");
+        assert_eq!(
+            p.derived_session("sub0-1").as_deref(),
+            Some("20261230-125119-e76d-sub0-1")
+        );
+        assert!(p.scoped("sub0-1").is_some());
+        assert!(p.scoped("").is_none());
+        // The parent keeps its own binding.
+        assert!(p
+            .affinity_headers()
+            .iter()
+            .all(|(_, v)| v == "20261230-125119-e76d"));
     }
 
     #[test]

@@ -6,20 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::llm::Message;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Record {
-    Meta {
-        created_at: String,
-        workdir: String,
-        model: String,
-    },
-    Message {
-        message: Message,
-    },
+    Message { message: Message },
 }
 
 /// Borrowed mirror of [`Record`] for serialization: avoids cloning every
@@ -36,6 +30,104 @@ enum RecordRef<'a> {
     Message {
         message: &'a Message,
     },
+}
+
+/// Minimal borrowed header for `info()`/`list()`: skips the `message` payload
+/// entirely instead of deserializing (and copying) full tool outputs just to
+/// count messages and read the first user line.
+#[derive(Deserialize)]
+struct MessageHead<'a> {
+    #[serde(borrow)]
+    role: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct RecordHead<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    message: Option<MessageHead<'a>>,
+    #[serde(default, borrow)]
+    created_at: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    workdir: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+}
+
+/// Extracts the first line (<= 70 chars) of a JSON line's `"content"` value
+/// without deserializing/copying the entire message body. Display-only.
+fn extract_first_line_preview(raw: &[u8]) -> String {
+    let Some(start) = raw
+        .windows(b"\"content\"".len())
+        .position(|w| w == b"\"content\"")
+    else {
+        return String::new();
+    };
+    let rest = &raw[start + b"\"content\"".len()..];
+    let Some(colon) = rest.iter().position(|&b| b == b':') else {
+        return String::new();
+    };
+    let mut s = &rest[colon + 1..];
+    while s.first() == Some(&b' ') {
+        s = &s[1..];
+    }
+    if s.first() != Some(&b'"') {
+        return String::new();
+    }
+    s = &s[1..];
+    let mut out = String::new();
+    let mut i = 0;
+    while i < s.len() && out.chars().count() < 70 {
+        match s[i] {
+            b'"' => break,
+            b'\\' => {
+                if i + 1 >= s.len() {
+                    break;
+                }
+                match s[i + 1] {
+                    b'n' | b'r' => break,
+                    b't' => {
+                        out.push(' ');
+                        i += 2;
+                    }
+                    b'"' => {
+                        out.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'u' => {
+                        i += 2;
+                        while i < s.len() && s[i].is_ascii_hexdigit() {
+                            i += 1;
+                        }
+                    }
+                    other => {
+                        out.push(other as char);
+                        i += 2;
+                    }
+                }
+            }
+            b if b < 0x80 => {
+                out.push(b as char);
+                i += 1;
+            }
+            _ => {
+                let Some(ch) = std::str::from_utf8(&s[i..])
+                    .ok()
+                    .and_then(|t| t.chars().next())
+                else {
+                    break;
+                };
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -189,7 +281,11 @@ impl SessionStore {
             if buf.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            if let Ok(Record::Message { message }) = serde_json::from_slice::<Record>(&buf) {
+            // Meta lines are skipped (they don't match the single `message` variant).
+            if let Ok(Record::Message { mut message }) = serde_json::from_slice::<Record>(&buf) {
+                // Older sessions may still contain one-shot tail hints written
+                // before transient stripping existed; drop them on resume.
+                message.strip_transient();
                 out.push(message);
             }
         }
@@ -229,27 +325,28 @@ impl SessionStore {
             if reader.read_until(b'\n', &mut buf)? == 0 {
                 break;
             }
-            if let Ok(record) = serde_json::from_slice::<Record>(&buf) {
-                match record {
-                    Record::Meta {
-                        created_at,
-                        workdir,
-                        model,
-                    } => meta = Some((created_at, workdir, model)),
-                    Record::Message { message } => {
-                        count += 1;
-                        if message.role == "user" && preview.is_empty() {
-                            preview = message
-                                .content
-                                .unwrap_or_default()
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(70)
-                                .collect();
+            if let Ok(record) = serde_json::from_slice::<RecordHead<'_>>(&buf) {
+                match record.kind.as_ref() {
+                    "meta" => {
+                        if let (Some(created_at), Some(workdir), Some(model)) =
+                            (record.created_at, record.workdir, record.model)
+                        {
+                            meta = Some((
+                                created_at.into_owned(),
+                                workdir.into_owned(),
+                                model.into_owned(),
+                            ));
                         }
                     }
+                    "message" => {
+                        count += 1;
+                        if record.message.as_ref().is_some_and(|m| m.role == "user")
+                            && preview.is_empty()
+                        {
+                            preview = extract_first_line_preview(&buf);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -398,5 +495,29 @@ mod tests {
         assert_eq!(store.list().unwrap()[0].preview, "hello");
         store.delete(&id).unwrap();
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn info_preview_handles_escaped_text_and_large_tool_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore {
+            dir: dir.path().to_path_buf(),
+            active_lock: std::sync::Mutex::new(None),
+            ephemeral: false,
+        };
+        let id = store.create(Path::new("/tmp/proj"), "m").unwrap();
+        store
+            .append_messages(
+                &id,
+                [
+                    &Message::user("第一行 \"带引号\"\n第二行"),
+                    &Message::tool_result("call_1", "x".repeat(200_000)),
+                ],
+            )
+            .unwrap();
+        let info = store.info(&id).unwrap();
+        assert_eq!(info.message_count, 2);
+        assert_eq!(info.preview, "第一行 \"带引号\"");
+        store.delete(&id).unwrap();
     }
 }

@@ -130,14 +130,17 @@ const TOOLS: &str = r#"工具返回值会回传给模型；出错时以 "Error: 
 
 共 6 个核心内置工具（list_files/grep 已合并为 search，git 工具改由 exec_command 执行），以压低每轮固定 schema 的 token；
 启动时另注册 1 个只读编排工具 subagent（含其 schema 总字节仍 < 4KB）。
-同轮连续的 read 权限工具调用会并行执行，结果仍按调用顺序回填；write / execute 逐个审批与执行。
+同轮连续的 read 权限工具调用会并行执行，结果仍按调用顺序回填（同名同参的重复调用只执行一次）；write / execute 逐个审批与执行。
+子智能体使用独立的 Magpie 亲和作用域，汇总附「涉及」工具/路径摘要便于复核。
 截断输出、工具错误与审批拒绝都带可操作的下一步提示（strict 拒绝与用户拒绝区分开）。
-Provider 的流内错误、停止原因与瞬时故障重试（429 / 5xx / 断流）都会记为日志并在必要时提示，不会静默返回空答案；最后一轮会要求模型直接收尾总结。
+Provider 的流内错误、停止原因与瞬时故障重试（429 / 5xx / 断流）都会记为日志并在必要时提示，不会静默返回空答案；
+空回答会发提示并自动补一次无工具收尾请求；轮次用尽且没有最终文本时用非流式请求生成交接总结；
+一次性尾注（轮次/上下文提醒、最后一轮、失败交接）不会落盘，恢复会话不会当成你说过的话。
 查看当前注册的工具：在会话中输入 /tools，或运行 `lac doctor` 看内置工具数量。"#;
 
 const KEYS: &str = r#"TUI（默认交互模式，或 --ui tui）
 
-  顶部状态栏         实时显示 上下文:对话/窗口 (占比) · 固定开销；清空对话后显示 0，固定开销单列；65% 变黄（软提醒），80% 变红（自动压缩阈值）
+  顶部状态栏         实时显示 上下文:对话/窗口 (占比) · 固定开销；清空对话后显示 0，固定开销单列；按 [compact] 的 soft/hard 比例变色（默认 65% 黄 / 80% 红）；/compact off 关闭自动压缩时追加「压缩:关」
   消息区             思考正文为蓝色斜体 Markdown（代码块保留语法高亮），回答正文保持默认颜色；标题显示 当前范围/总行数
 
   Enter              输入框：发送；消息区：展开/折叠选中的工具调用或思考项
@@ -186,7 +189,9 @@ const SLASH: &str = r#"TUI 与 inline REPL 共用（输入 / 后按 Tab 自动�
   /context clear         清空上下文，后续对话不再依赖之前消息（同 /new）
   /context compact       压缩上下文，后续对话使用压缩后的摘要/折叠结果（同 /compact）
   /context export [path] 导出上下文为 Markdown（默认 .lac/context.md），后续 AI 对话可引用该文件
-  /compact               手动强制压缩上下文（立即压缩，不等待 80% 阈值）
+  /compact               手动强制压缩上下文（立即压缩，不等待自动压缩阈值）
+  /compact on|off        开启 / 关闭当前对话的自动上下文压缩（不写回配置文件）
+  /compact status        查看当前对话的自动压缩开关与 3 个压缩比
   /model [name]          查看或切换模型（即时生效）
   /provider [name]       查看或切换 openai / anthropic / ollama / magpie
   /approval [mode]       查看或切换 prompt / auto / strict
@@ -231,7 +236,8 @@ const CONFIG: &str = r#"优先级（低 → 高）：全局配置 < 项目 .lac/
   stream_idle_timeout_secs 默认 120：流式响应两次数据间最大静默秒数（无总请求超时，连接超时 15s）
   max_tool_output_bytes 默认 32768
   max_turns             默认 24
-  context_window        默认按模型自动推断（gpt-4o 128k / claude 200k / qwen2.5-coder 32k / group/freeauto 1m，未知 32k）；可显式覆盖；低于 80% 保持历史 append-only 以命中 prompt 缓存，超 80% 才压缩
+  context_window        默认按模型自动推断（gpt-4o 128k / claude 200k / qwen2.5-coder 32k / group/freeauto 1m，未知 32k）；可显式覆盖；低于 hard_ratio（默认 80%）保持历史 append-only 以命中 prompt 缓存，超过才压缩
+  [compact]             当前对话的上下文压缩规则：enabled（默认 true，关闭后不自动折叠/摘要也不发软提醒，手动 /compact 仍可用）、soft_ratio（软提醒阈值，默认 0.65）、hard_ratio（自动折叠/摘要阈值，默认 0.80，需 >= soft_ratio）、keep_ratio（摘要后原样保留最近消息的比例，默认 0.50）；比例范围 (0,1)（hard_ratio 可为 1.0），非法值启动报错；会话内可用 /compact on|off|status 临时切换/查看
   max_output_tokens     默认 8192
   temperature           未设置
   system_prompt         追加到 system prompt
@@ -313,15 +319,16 @@ const SESSIONS: &str = r#"存储位置
                                可配合 --resume 只读回放）；脚本/测试/探针建议使用
   会话中 /resume、/delete 管理
 
-上下文压缩与缓存（每次推理前检查，阈值计入工具 schema 开销）
-  - 低于 context_window 的 80% 时完全不改写旧消息，保持 append-only 前缀以持续命中 prompt 缓存
-  - 超过 65% 时在最新消息尾部追加一次软提醒；剩余轮次 ≤3 时提示模型收尾（不改写前缀）
-  - 超过 80% 时折叠较早的工具输出（保留首尾；已加载的技能正文不折叠）
-  - 仍超限时把前半段对话压成结构化检查点（目标 / 约束 / 已完成 / 决策 / 文件 / 待办 / 上下文），
+上下文压缩与缓存（每次推理前检查，阈值计入工具 schema 开销；由 [compact] 配置）
+  - enabled=false 时跳过以下自动压缩与软提醒（手动 /compact 仍可压缩）；会话内 /compact on|off 可切换，/compact status 查看压缩比
+  - 低于 hard_ratio（默认 80%）时不改写旧消息，保持 append-only 前缀以持续命中 prompt 缓存
+  - 超过 soft_ratio（默认 65%）时在最新消息尾部追加一次软提醒；剩余轮次 ≤3 时提示模型收尾（不改写前缀）
+  - 超过 hard_ratio（默认 80%）时折叠较早的工具输出（保留首尾；已加载的技能正文不折叠）
+  - 仍超限时按 keep_ratio（默认 50%）保留最新的消息，把更早的对话压成结构化检查点（目标 / 约束 / 已完成 / 决策 / 文件 / 待办 / 上下文），
     切分点落在 user 消息上；摘要输入会截断过长的工具结果
   - 每轮统计 cached_tokens 并显示缓存命中；/compact 或 /context compact 可手动强制压缩（下一轮直接使用压缩后的上下文）；
-    /context 查看统计与占比，/context clear 清空，/context export 导出上下文文件；
-    TUI 顶部标题栏实时显示 上下文:对话/窗口 (占比) · 固定XX（清空对话后对话为 0；65% 黄色 / 80% 红色）。"#;
+    /context 查看统计与占比（含开关与压缩比），/context clear 清空，/context export 导出上下文文件；
+    TUI 顶部标题栏实时显示 上下文:对话/窗口 (占比) · 固定XX（清空对话后对话为 0；按 soft/hard 比例变色，默认 65% 黄色 / 80% 红色）。"#;
 
 const UNINSTALL: &str = r#"用法
   lac uninstall              列出计划并确认后删除

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use serde_json::json;
 
+use crate::config::CompactConfig;
 use crate::llm::{LlmProvider, Message};
 use crate::log;
 
@@ -14,6 +15,22 @@ pub struct CompactReport {
 
 pub struct ContextManager {
     pub window: usize,
+    /// Multiplier applied to the local heuristic estimate, learned from the
+    /// provider's reported `prompt_tokens` (see `llm::TokenCalibration`).
+    /// Defaults to 1.0 so callers that never calibrate behave exactly as before.
+    scale: f64,
+    /// Switch and ratios from the `[compact]` config for this conversation.
+    compact: CompactConfig,
+}
+
+/// `0.65 -> "65%"`, `0.625 -> "62.5%"` for help/report text.
+pub fn format_ratio_percent(ratio: f64) -> String {
+    let pct = ratio * 100.0;
+    if (pct - pct.round()).abs() < 0.05 {
+        format!("{:.0}%", pct)
+    } else {
+        format!("{:.1}%", pct)
+    }
 }
 
 /// Human-readable token count for context stats (10000 -> "10k", 1000000 -> "1m").
@@ -33,13 +50,15 @@ pub fn format_token_count(tokens: usize) -> String {
 }
 
 /// Estimated request budget breakdown: system prompt + tool schemas + messages.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContextStats {
     pub window: usize,
     pub system_tokens: usize,
     pub tools_tokens: usize,
     pub message_tokens: usize,
     pub message_count: usize,
+    /// Compaction switch and ratios in effect for this conversation.
+    pub compact: CompactConfig,
 }
 
 impl ContextStats {
@@ -67,12 +86,22 @@ impl ContextStats {
         let used = self.used();
         let pct = self.percent();
         let share = |tokens: usize| tokens as f64 / self.window.max(1) as f64 * 100.0;
-        let status = if pct >= 80.0 {
-            "已超过 80% 自动压缩阈值，下一轮会先压缩"
-        } else if pct >= 65.0 {
-            "已进入 65% 软提醒区间"
+        let soft = self.compact.soft_ratio * 100.0;
+        let hard = self.compact.hard_ratio * 100.0;
+        let status = if !self.compact.enabled {
+            "已关闭自动压缩（/compact on 恢复，手动 /compact 仍可用）".to_string()
+        } else if pct >= hard {
+            format!(
+                "已超过 {} 自动压缩阈值，下一轮会先压缩",
+                format_ratio_percent(self.compact.hard_ratio)
+            )
+        } else if pct >= soft {
+            format!(
+                "已进入 {} 软提醒区间",
+                format_ratio_percent(self.compact.soft_ratio)
+            )
         } else {
-            "正常"
+            "正常".to_string()
         };
         let remaining_pct = if used > self.window {
             0.0
@@ -106,9 +135,13 @@ impl ContextStats {
                 pct
             ),
             format!(
-                "  剩余 {} tokens（{:.1}%）；阈值：65% 软提醒 / 80% 自动压缩；状态：{}",
+                "  剩余 {} tokens（{:.1}%）；阈值：{} 软提醒 / {} 自动压缩 / 摘要保留 {}（自动压缩：{}）；状态：{}",
                 format_token_count(self.remaining()),
                 remaining_pct,
+                format_ratio_percent(self.compact.soft_ratio),
+                format_ratio_percent(self.compact.hard_ratio),
+                format_ratio_percent(self.compact.keep_ratio),
+                if self.compact.enabled { "开启" } else { "关闭" },
                 status
             ),
         ]
@@ -116,18 +149,41 @@ impl ContextStats {
 }
 
 impl ContextManager {
+    /// Default-ratio manager for unit tests.
+    #[cfg(test)]
     pub fn new(window: usize) -> Self {
-        Self { window }
+        Self::with_settings(window, 1.0, CompactConfig::default())
+    }
+
+    /// Like [`ContextManager::new`] with a learned estimate scale factor.
+    #[cfg(test)]
+    pub fn with_scale(window: usize, scale: f64) -> Self {
+        Self::with_settings(window, scale, CompactConfig::default())
+    }
+
+    /// Full construction from the `[compact]` config (switch + three ratios).
+    pub fn with_settings(window: usize, scale: f64, compact: CompactConfig) -> Self {
+        Self {
+            window,
+            scale: scale.clamp(0.5, 2.0),
+            compact,
+        }
     }
 
     pub fn approx_tokens(messages: &[Message]) -> usize {
         messages.iter().map(|m| m.approx_tokens()).sum()
     }
 
-    /// Keep the prompt prefix append-only while below 80% of the window so the
-    /// provider's prompt cache keeps hitting; at 80% fold old tool outputs
-    /// harder and, if still over budget, summarize the older half of the
-    /// conversation via the provider (one unavoidable cache invalidation).
+    /// Calibrated token estimate used for the 65% / 80% thresholds.
+    pub fn scaled_tokens(&self, messages: &[Message]) -> usize {
+        (Self::approx_tokens(messages) as f64 * self.scale).round() as usize
+    }
+
+    /// Keep the prompt prefix append-only while below the configured hard
+    /// ratio so the provider's prompt cache keeps hitting; at the hard ratio
+    /// fold old tool outputs and, if still over budget, summarize older turns
+    /// via the provider (one unavoidable cache invalidation). When automatic
+    /// compaction is disabled this is a no-op; manual compaction still runs.
     pub async fn compact(
         &self,
         messages: &mut Vec<Message>,
@@ -139,8 +195,8 @@ impl ContextManager {
     }
 
     /// Explicit user-requested compaction (`/compact`, `/context compact`):
-    /// compress even below the 80% threshold instead of preserving the cached
-    /// prefix untouched.
+    /// compress even below the hard threshold (and while automatic compaction
+    /// is disabled) instead of preserving the cached prefix untouched.
     pub async fn compact_manual(
         &self,
         messages: &mut Vec<Message>,
@@ -158,8 +214,13 @@ impl ContextManager {
         extra_tokens: usize,
         force: bool,
     ) -> Result<Option<CompactReport>> {
-        let threshold = (self.window as f64 * 0.8) as usize;
-        let tokens = Self::approx_tokens(messages) + extra_tokens;
+        if !force && !self.compact.enabled {
+            // Per-conversation switch (`[compact] enabled` / `/compact off`):
+            // leave the prompt prefix untouched until the user compacts manually.
+            return Ok(None);
+        }
+        let threshold = (self.window as f64 * self.compact.hard_ratio) as usize;
+        let tokens = self.scaled_tokens(messages) + extra_tokens;
         if !force && tokens <= threshold {
             // Deliberately do not rewrite old messages here: mutating any
             // earlier message invalidates the KV/prompt cache for every later
@@ -171,18 +232,19 @@ impl ContextManager {
         // Phase 1: shorten older tool outputs in place. Loaded skill bodies are
         // instructions the model is actively following, so they stay intact.
         let folded = fold_old_tool_outputs(messages, 6);
-        if folded {
+        if folded && crate::log::is_enabled(crate::log::Level::Debug) {
             log::debug(
                 "context.fold",
                 json!({
                     "phase": "hard",
                     "keep_recent": 6,
                     "messages": messages.len(),
-                    "approx_tokens": Self::approx_tokens(messages),
+                    "approx_tokens": self.scaled_tokens(messages),
+                    "scale": self.scale,
                 }),
             );
         }
-        if !force && Self::approx_tokens(messages) + extra_tokens <= threshold {
+        if !force && self.scaled_tokens(messages) + extra_tokens <= threshold {
             return Ok(Some(CompactReport {
                 note: if folded {
                     "已折叠旧工具输出以释放上下文".into()
@@ -221,8 +283,23 @@ impl ContextManager {
         // the next `run()` can install the real prompt without losing the summary.
         let has_system = messages.first().is_some_and(|m| m.role == "system");
         let body_start = usize::from(has_system);
-        let Some(split) = ((messages.len() / 2).max(body_start + 1)..messages.len())
-            .find(|&i| i > body_start && messages[i].role == "user")
+        // Keep the newest `keep_ratio` share of the history verbatim and
+        // summarize everything before it. The cut must still land on a user
+        // message so tool_calls and their results are never separated.
+        let keep_count =
+            ((messages.len() as f64 * self.compact.keep_ratio).round() as usize).max(1);
+        let target = messages
+            .len()
+            .saturating_sub(keep_count)
+            .max(body_start + 1);
+        let is_user_boundary = |i: usize| i > body_start && messages[i].role == "user";
+        let Some(split) = (target..messages.len())
+            .find(|&i| is_user_boundary(i))
+            .or_else(|| {
+                (body_start + 1..messages.len())
+                    .rev()
+                    .find(|&i| is_user_boundary(i))
+            })
         else {
             return Ok(stop(if folded {
                 "已折叠旧工具输出，但找不到安全的摘要切分点"
@@ -306,16 +383,43 @@ impl ContextManager {
 /// Shorten tool results older than the last `keep_recent` messages in place.
 /// Loaded skill bodies (`[skill:` marker) are instructions the model is actively
 /// following, so they stay intact. Returns true when anything was folded.
+///
+/// The fold marker names the originating tool call (name + brief args) so the
+/// model knows *what* was dropped and can re-read it deliberately instead of
+/// guessing or re-running everything.
 fn fold_old_tool_outputs(messages: &mut [Message], keep_recent: usize) -> bool {
     let cutoff = messages.len().saturating_sub(keep_recent);
+    // tool_call_id -> "name args_brief" from earlier assistant turns.
+    let mut origins: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for msg in messages.iter() {
+        if let Some(calls) = &msg.tool_calls {
+            for call in calls {
+                let brief = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                    .map(|v| crate::tools::args_brief(&v))
+                    .unwrap_or_else(|_| call.function.arguments.chars().take(60).collect());
+                let label = if brief.is_empty() {
+                    call.function.name.clone()
+                } else {
+                    format!("{} {}", call.function.name, brief)
+                };
+                origins.insert(call.id.clone(), label);
+            }
+        }
+    }
     let mut folded = false;
     for msg in messages.iter_mut().take(cutoff) {
         if msg.role == "tool" {
+            let origin = msg
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| origins.get(id))
+                .cloned();
             if let Some(text) = msg.content.as_mut() {
                 if text.len() > 600
                     && !text.contains("[已折叠")
                     && !text.starts_with(crate::skills::MARKER)
                 {
+                    let total_chars = text.chars().count();
                     let head: String = text.chars().take(300).collect();
                     let tail: String = text
                         .chars()
@@ -325,7 +429,12 @@ fn fold_old_tool_outputs(messages: &mut [Message], keep_recent: usize) -> bool {
                         .into_iter()
                         .rev()
                         .collect();
-                    *text = format!("{head}\n... [已折叠 {} 字符] ...\n{tail}", text.len());
+                    let source = origin.unwrap_or_else(|| "工具输出".to_string());
+                    *text = format!(
+                        "{head}\n... [已折叠 {} 字符 · {source}；需要时用 read_file/search 重新获取] ...\n{tail}",
+                        total_chars
+                    );
+                    msg.invalidate_tokens();
                     folded = true;
                 }
             }
@@ -460,6 +569,7 @@ mod tests {
                     name: "read_file".into(),
                     arguments: "{}".into(),
                 },
+                parsed_args: Default::default(),
             }]),
         ));
         msgs.push(Message::tool_result("c1", "y".repeat(4000)));
@@ -550,6 +660,7 @@ mod tests {
                         name: "read_file".into(),
                         arguments: "{}".into(),
                     },
+                    parsed_args: Default::default(),
                 }]),
             ),
             Message::tool_result("c1", "x".repeat(9000)),
@@ -626,6 +737,7 @@ mod tests {
             tools_tokens: 1_000,
             message_tokens: 7_000,
             message_count: 4,
+            compact: CompactConfig::default(),
         };
         assert_eq!(stats.used(), 10_000);
         assert_eq!(stats.remaining(), 990_000);
@@ -633,11 +745,61 @@ mod tests {
         assert_eq!(stats.fixed_tokens(), 3_000);
         let text = stats.report_lines("openai/gpt-4o").join("\n");
         assert!(text.contains("窗口 1m"));
-        assert!(text.contains("对话消息 7k / 1m tokens（0.7%，4 条）"), "got: {text}");
+        assert!(
+            text.contains("对话消息 7k / 1m tokens（0.7%，4 条）"),
+            "got: {text}"
+        );
         assert!(text.contains("固定开销 3k（0.3%）：系统提示 2k · 工具 schema 1k"));
-        assert!(text.contains("合计已用 10k / 1m tokens（1.0%）"), "got: {text}");
+        assert!(
+            text.contains("合计已用 10k / 1m tokens（1.0%）"),
+            "got: {text}"
+        );
         assert!(text.contains("剩余 990k tokens（99.0%）"));
+        assert!(
+            text.contains("阈值：65% 软提醒 / 80% 自动压缩 / 摘要保留 50%（自动压缩：开启）"),
+            "got: {text}"
+        );
         assert!(text.contains("状态：正常"));
+    }
+
+    #[test]
+    fn context_stats_reports_custom_ratios_and_disabled_compaction() {
+        let custom = CompactConfig {
+            enabled: false,
+            soft_ratio: 0.5,
+            hard_ratio: 0.7,
+            keep_ratio: 0.25,
+        };
+        let mut stats = ContextStats {
+            window: 100_000,
+            system_tokens: 0,
+            tools_tokens: 0,
+            message_tokens: 0,
+            message_count: 0,
+            compact: custom,
+        };
+        let text = stats.report_lines("openai/gpt-4o").join("\n");
+        assert!(
+            text.contains("阈值：50% 软提醒 / 70% 自动压缩 / 摘要保留 25%（自动压缩：关闭）"),
+            "got: {text}"
+        );
+        assert!(text.contains("状态：已关闭自动压缩"), "got: {text}");
+        // Disabled compaction never reports the hard threshold as active.
+        stats.message_tokens = 80_000;
+        let text = stats.report_lines("openai/gpt-4o").join("\n");
+        assert!(!text.contains("下一轮会先压缩"), "got: {text}");
+        // Enabled with custom ratios: 80% is above hard (70) and soft (50).
+        stats.compact.enabled = true;
+        let text = stats.report_lines("openai/gpt-4o").join("\n");
+        assert!(
+            text.contains("状态：已超过 70% 自动压缩阈值，下一轮会先压缩"),
+            "got: {text}"
+        );
+        stats.message_tokens = 60_000;
+        let text = stats.report_lines("openai/gpt-4o").join("\n");
+        assert!(text.contains("状态：已进入 50% 软提醒区间"), "got: {text}");
+        assert_eq!(format_ratio_percent(0.65), "65%");
+        assert_eq!(format_ratio_percent(0.625), "62.5%");
     }
 
     #[tokio::test]
@@ -680,5 +842,134 @@ mod tests {
             .unwrap();
         assert!(!report.summarized);
         assert!(report.note.contains("过短"), "{}", report.note);
+    }
+
+    #[test]
+    fn fold_marker_names_the_tool_and_args() {
+        let call = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"src/main.rs"}"#.into(),
+            },
+            parsed_args: Default::default(),
+        };
+        let mut msgs = vec![
+            Message::user("go"),
+            Message::assistant("", Some(vec![call])),
+            Message::tool_result("c1", "x".repeat(2000)),
+            Message::user("next"),
+            Message::assistant("ok", None),
+            Message::user("more"),
+        ];
+        assert!(fold_old_tool_outputs(&mut msgs, 2));
+        let folded = msgs[2].content.as_deref().unwrap();
+        assert!(folded.contains("[已折叠"), "{folded}");
+        assert!(folded.contains("read_file path=src/main.rs"), "{folded}");
+        assert!(folded.contains("重新获取"), "{folded}");
+        assert!(folded.len() < 1000);
+    }
+
+    #[test]
+    fn scaled_tokens_applies_learned_factor() {
+        let msgs = vec![Message::user("hello world this is a test message")];
+        let base = ContextManager::approx_tokens(&msgs);
+        assert_eq!(ContextManager::new(1000).scaled_tokens(&msgs), base);
+        let scaled = ContextManager::with_scale(1000, 1.5).scaled_tokens(&msgs);
+        assert_eq!(scaled, (base as f64 * 1.5).round() as usize);
+        // Out-of-range factors are clamped.
+        let clamped = ContextManager::with_scale(1000, 99.0).scaled_tokens(&msgs);
+        assert_eq!(clamped, (base as f64 * 2.0).round() as usize);
+    }
+
+    #[tokio::test]
+    async fn disabled_compaction_skips_auto_but_manual_still_compacts() {
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::tool_result("t1", "x".repeat(40_000)),
+            Message::user("next"),
+            Message::assistant("ok", None),
+            Message::user("next2"),
+            Message::assistant("ok", None),
+            Message::user("next3"),
+            Message::assistant("ok", None),
+        ];
+        let before: Vec<Option<String>> = msgs.iter().map(|m| m.content.clone()).collect();
+        let disabled = CompactConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let cm = ContextManager::with_settings(10_000, 1.0, disabled);
+        assert!(cm
+            .compact(&mut msgs, &MockProvider, 0)
+            .await
+            .unwrap()
+            .is_none());
+        let after: Vec<Option<String>> = msgs.iter().map(|m| m.content.clone()).collect();
+        assert_eq!(before, after, "disabled compaction must not touch history");
+        let report = cm
+            .compact_manual(&mut msgs, &MockProvider, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.summarized);
+        assert!(msgs[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("[历史对话摘要]"));
+    }
+
+    #[tokio::test]
+    async fn custom_ratios_control_threshold_and_retained_tail() {
+        let mut msgs = vec![Message::system("sys"), Message::user("u0")];
+        for i in 1..=3 {
+            msgs.push(Message::assistant(
+                format!("a{i} {}", "z".repeat(6000)),
+                None,
+            ));
+            msgs.push(Message::user(format!("u{i}")));
+        }
+        msgs.push(Message::assistant("a4", None));
+        // 9 messages, ~4.5K tokens: above 30% of 10K, below the default 80%.
+        let custom = CompactConfig {
+            hard_ratio: 0.3,
+            keep_ratio: 0.25,
+            ..Default::default()
+        };
+        let cm = ContextManager::with_settings(10_000, 1.0, custom);
+        let report = cm
+            .compact(&mut msgs, &MockProvider, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.summarized, "{}", report.note);
+        // keep_ratio 0.25 of 9 -> keep 2 newest messages (split on user u3).
+        assert_eq!(msgs.len(), 4, "system + summary + u3 + a4");
+        assert_eq!(msgs[2].content.as_deref(), Some("u3"));
+        assert_eq!(msgs[3].content.as_deref(), Some("a4"));
+        assert!(msgs[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("[历史对话摘要]"));
+
+        // Default config stays below the 80% threshold for the same payload.
+        let mut default_msgs = vec![Message::system("sys"), Message::user("u0")];
+        for i in 1..=3 {
+            default_msgs.push(Message::assistant(
+                format!("a{i} {}", "z".repeat(6000)),
+                None,
+            ));
+            default_msgs.push(Message::user(format!("u{i}")));
+        }
+        default_msgs.push(Message::assistant("a4", None));
+        let default_cm = ContextManager::new(10_000);
+        assert!(default_cm
+            .compact(&mut default_msgs, &MockProvider, 0)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

@@ -20,6 +20,11 @@ provider = "openai"       # openai（任意 OpenAI 兼容端点）| anthropic | 
 approval = "prompt"       # prompt：写操作/命令需要确认 | auto：全部允许 | strict：仅只读 + 白名单
 max_turns = 24
 # context_window = 128000   # 可选：留空/注释时按当前模型自动推断（如 gpt-4o 128k、claude 200k、qwen2.5-coder 32k、freeauto 1m）
+# [compact]                 # 当前对话上下文压缩开关与 3 个压缩比（也可用 /compact on|off|status 临时切换）
+# enabled = true
+# soft_ratio = 0.65         # 软提醒阈值（占窗口比例）
+# hard_ratio = 0.80         # 自动折叠/摘要阈值（需 >= soft_ratio）
+# keep_ratio = 0.50         # 摘要后保留最近消息的比例
 # max_output_tokens = 8192
 # shell_timeout_secs = 120
 # stream_idle_timeout_secs = 120  # 流式响应两次数据间最大静默秒数（也可设 LAC_STREAM_IDLE_TIMEOUT）
@@ -44,6 +49,11 @@ const PROJECT_CONFIG_TEMPLATE: &str = r#"# lac 项目级配置（仅对当前项
 # approval = "prompt"       # prompt | auto | strict
 # allowed_commands = ["cargo test", "cargo clippy", "cargo build"]
 # context_window = 128000   # 可选：显式覆盖模型推断的上下文窗口
+# [compact]                 # 当前对话上下文压缩开关与 3 个压缩比
+# enabled = true
+# soft_ratio = 0.65
+# hard_ratio = 0.80
+# keep_ratio = 0.50
 # system_prompt = "本项目的额外约定……"
 
 # 项目专属技能放在 .lac/skills/<name>/SKILL.md（也可用 lac skill new <name> 生成模板）

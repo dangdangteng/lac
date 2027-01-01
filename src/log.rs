@@ -15,7 +15,7 @@
 //!   are pruned on start.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -79,8 +79,10 @@ pub struct LogRecord {
 struct OpenFile {
     date: String,
     path: PathBuf,
-    file: File,
+    file: BufWriter<File>,
     size: u64,
+    buffered: usize,
+    last_flush: std::time::Instant,
 }
 
 /// Append-only writer for one directory, with daily files, size rotation and
@@ -117,12 +119,13 @@ impl Writer {
         self.dir.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    fn write_line(&self, line: &str) {
+    /// Buffered append: batches small info lines (<= 16 KiB / 250 ms), while
+    /// warnings/errors flush immediately so diagnostics survive a crash.
+    fn write_line(&self, line: &str, date: &str, urgent: bool) {
         let dir = self.dir();
         if dir.as_os_str().is_empty() {
             return;
         }
-        let date = Local::now().format("%Y-%m-%d").to_string();
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
@@ -140,16 +143,20 @@ impl Writer {
             };
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
             *guard = Some(OpenFile {
-                date: date.clone(),
+                date: date.to_string(),
                 path,
-                file,
+                file: BufWriter::new(file),
                 size,
+                buffered: 0,
+                last_flush: std::time::Instant::now(),
             });
         }
         let Some(open) = guard.as_mut() else {
             return;
         };
         if open.size > 0 && open.size + line.len() as u64 > self.max_bytes {
+            let _ = open.file.flush();
+            open.buffered = 0;
             let backup = dir.join(format!("lac-{date}.1.jsonl"));
             let _ = fs::rename(&open.path, &backup);
             if let Ok(file) = OpenOptions::new()
@@ -157,12 +164,31 @@ impl Writer {
                 .append(true)
                 .open(&open.path)
             {
-                open.file = file;
+                open.file = BufWriter::new(file);
                 open.size = 0;
             }
         }
         if open.file.write_all(line.as_bytes()).is_ok() {
             open.size += line.len() as u64;
+            open.buffered += line.len();
+        }
+        if urgent
+            || open.buffered >= 16 * 1024
+            || open.last_flush.elapsed() >= std::time::Duration::from_millis(250)
+        {
+            let _ = open.file.flush();
+            open.buffered = 0;
+            open.last_flush = std::time::Instant::now();
+        }
+    }
+
+    fn flush(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(open) = guard.as_mut() {
+                let _ = open.file.flush();
+                open.buffered = 0;
+                open.last_flush = std::time::Instant::now();
+            }
         }
     }
 
@@ -194,8 +220,10 @@ impl Logger {
         if !self.accepts(level) {
             return;
         }
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let date = ts[..10].to_string();
         let record = LogRecord {
-            ts: Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+            ts,
             level: level.as_str().to_string(),
             event: event.to_string(),
             session: current_session(),
@@ -204,7 +232,8 @@ impl Logger {
         };
         if let Ok(mut line) = serde_json::to_string(&record) {
             line.push('\n');
-            self.writer.write_line(&line);
+            self.writer
+                .write_line(&line, &date, level.rank() > Level::Info.rank());
         }
     }
 }
@@ -365,6 +394,13 @@ pub fn reset_writer() {
     }
 }
 
+/// Flushes buffered log lines to disk. Called at process exit and after a run.
+pub fn flush() {
+    if let Some(logger) = LOGGER.get() {
+        logger.writer.flush();
+    }
+}
+
 pub fn debug(event: &str, data: Value) {
     emit(Level::Debug, event, data);
 }
@@ -501,6 +537,11 @@ mod tests {
         }
     }
 
+    fn records(logger: &Logger, dir: &Path) -> Vec<LogRecord> {
+        logger.writer.flush();
+        read_records(dir)
+    }
+
     #[test]
     fn writes_jsonl_and_reads_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -511,7 +552,7 @@ mod tests {
             json!({"name": "read_file", "error": "boom"}),
         );
         logger.emit(Level::Info, "tool.end", json!({"name": "read_file"}));
-        let records = read_records(dir.path());
+        let records = records(&logger, dir.path());
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].event, "tool.error");
         assert_eq!(records[0].level, "error");
@@ -526,13 +567,13 @@ mod tests {
         let logger = test_logger(dir.path());
         logger.emit(Level::Debug, "dbg", json!({}));
         assert!(
-            read_records(dir.path()).is_empty(),
+            records(&logger, dir.path()).is_empty(),
             "debug must be filtered at info level"
         );
         logger.enabled.store(false, Ordering::Relaxed);
         logger.emit(Level::Error, "err", json!({}));
         assert!(
-            read_records(dir.path()).is_empty(),
+            records(&logger, dir.path()).is_empty(),
             "disabled logger must not write"
         );
     }
@@ -551,7 +592,7 @@ mod tests {
             .iter()
             .any(|f| f.to_string_lossy().ends_with(".1.jsonl")));
         // All records survive across the rotated files.
-        assert_eq!(read_records(dir.path()).len(), 4);
+        assert_eq!(records(&logger, dir.path()).len(), 4);
     }
 
     #[test]

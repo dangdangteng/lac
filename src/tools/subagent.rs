@@ -30,6 +30,9 @@ pub struct SubagentTool {
     provider: Arc<dyn LlmProvider>,
     child_registry: Arc<Registry>,
     permits: Arc<Semaphore>,
+    /// Monotonic call counter so each subagent batch gets a distinct affinity
+    /// scope and log scope (`subagent:<call>:<index>`).
+    calls: std::sync::atomic::AtomicU64,
 }
 
 impl SubagentTool {
@@ -38,6 +41,7 @@ impl SubagentTool {
             provider,
             child_registry,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            calls: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -94,10 +98,7 @@ impl Tool for SubagentTool {
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> Result<String> {
         let tasks = parse_tasks(args)?;
         let started = Instant::now();
-        let titles: Vec<String> = tasks
-            .iter()
-            .map(|t| log::excerpt(&t.title, 120))
-            .collect();
+        let titles: Vec<String> = tasks.iter().map(|t| log::excerpt(&t.title, 120)).collect();
         log::info(
             "subagent.start",
             json!({
@@ -107,8 +108,17 @@ impl Tool for SubagentTool {
             }),
         );
 
+        let call = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let futs = tasks.clone().into_iter().enumerate().map(|(index, task)| {
-            let provider = self.provider.clone();
+            // Children have a completely different prompt prefix than the
+            // parent: give each its own derived affinity scope so they do not
+            // share (and evict) the parent's cached upstream channel.
+            let provider = self
+                .provider
+                .scoped(&format!("sub{call}-{index}"))
+                .unwrap_or_else(|| self.provider.clone());
             let child_registry = self.child_registry.clone();
             let permits = self.permits.clone();
             let ctx = ctx.clone();
@@ -122,6 +132,7 @@ impl Tool for SubagentTool {
                             task,
                             Err(anyhow!("子智能体并发调度器已关闭，请重试")),
                             task_started.elapsed().as_millis() as u64,
+                            Vec::new(),
                         )
                     }
                 };
@@ -136,22 +147,46 @@ impl Tool for SubagentTool {
 
                 let mut child_config = (*ctx.config).clone();
                 child_config.max_turns = child_config.max_turns.clamp(1, MAX_CHILD_TURNS);
-                let child_skills = Arc::new(crate::skills::Skills::discover(&child_config));
-                child_skills.set_enabled(ctx.skills.is_enabled());
+                // Reuse the parent's discovered skill definitions (only the
+                // per-child `loaded` set is independent); rediscovering from disk
+                // for every subagent task is pure repeated I/O.
+                let child_skills = Arc::new(crate::skills::Skills::from_items(
+                    ctx.skills.list().to_vec(),
+                    ctx.skills.is_enabled(),
+                ));
                 let child_ctx = ToolContext {
                     workdir: ctx.workdir.clone(),
                     config: Arc::new(child_config),
                     approver: ctx.approver.clone(),
                     session_allow: ctx.session_allow.clone(),
                     skills: child_skills,
+                    calibration: ctx.calibration.clone(),
                 };
                 let child_config = child_ctx.config.clone();
-                let agent = Agent::new_shared(provider, child_registry, child_ctx, child_config);
+                let agent = Agent::new_shared(provider, child_registry, child_ctx, child_config)
+                    .with_log_scope(format!("subagent:{call}:{index}"));
 
                 // Every child starts with only its own task; parent history,
-                // notes and tool output never leak into its context.
+                // notes and tool output never leak into its context. The trace
+                // of tool calls is kept so the summary can say what was
+                // inspected (the parent can re-read the paths if it needs to).
                 let mut messages = vec![Message::user(task.prompt.clone())];
-                let mut ignore = |_: AgentEvent| {};
+                let mut trace: Vec<String> = Vec::new();
+                let mut ignore = |ev: AgentEvent| {
+                    if let AgentEvent::ToolStart {
+                        name, args_brief, ..
+                    } = ev
+                    {
+                        let item = if args_brief.is_empty() {
+                            name
+                        } else {
+                            format!("{name} {args_brief}")
+                        };
+                        if trace.len() < 8 && !trace.contains(&item) {
+                            trace.push(item);
+                        }
+                    }
+                };
                 let res = agent.run(&mut messages, &mut ignore).await;
                 let elapsed_ms = task_started.elapsed().as_millis() as u64;
                 match &res {
@@ -179,11 +214,14 @@ impl Tool for SubagentTool {
                         }),
                     ),
                 }
-                (index, task, res, elapsed_ms)
+                (index, task, res, elapsed_ms, trace)
             }
         });
         let results = join_all(futs).await;
-        let ok = results.iter().filter(|(_, _, res, _)| res.is_ok()).count();
+        let ok = results
+            .iter()
+            .filter(|(_, _, res, _, _)| res.is_ok())
+            .count();
         let failed = results.len() - ok;
         let output = format_results(&results, ctx.config.max_tool_output_bytes);
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -258,17 +296,20 @@ fn parse_tasks(args: &Value) -> Result<Vec<Task>> {
     Ok(tasks)
 }
 
-fn format_results(
-    results: &[(usize, Task, Result<RunStats>, u64)],
-    max_bytes: usize,
-) -> String {
+/// `(index, task, outcome, elapsed_ms, tool_trace)` as produced by one run.
+type TaskResult = (usize, Task, Result<RunStats>, u64, Vec<String>);
+
+fn format_results(results: &[TaskResult], max_bytes: usize) -> String {
     struct Entry {
         head: String,
         body: String,
     }
 
     let total = results.len();
-    let ok = results.iter().filter(|(_, _, res, _)| res.is_ok()).count();
+    let ok = results
+        .iter()
+        .filter(|(_, _, res, _, _)| res.is_ok())
+        .count();
     let mut out = if ok == 0 {
         format!(
             "Error: 子智能体全部失败（{total} 项）：请检查失败原因后再决定是否重试或缩小任务。\n"
@@ -281,7 +322,7 @@ fn format_results(
     // fairly instead of the first task consuming everything before truncation.
     let mut entries: Vec<Entry> = Vec::with_capacity(total);
     let mut overhead = out.len();
-    for (index, task, res, elapsed_ms) in results {
+    for (index, task, res, elapsed_ms, trace) in results {
         let mut head = format!("\n[{}] {}\n", index + 1, task.title);
         let body = match res {
             Ok(stats) => {
@@ -305,6 +346,9 @@ fn format_results(
                     elapsed_ms,
                     suffix
                 ));
+                if !trace.is_empty() {
+                    head.push_str(&format!("涉及：{}\n", trace.join(" · ")));
+                }
                 let answer = stats.answer.trim();
                 if answer.is_empty() {
                     "（子智能体未返回文本结论）".to_string()
@@ -401,6 +445,7 @@ mod tests {
                             name: "read_file".into(),
                             arguments: json!({"path": "a.txt"}).to_string(),
                         },
+                        parsed_args: Default::default(),
                     }],
                     usage: Usage::default(),
                     stop_reason: None,
@@ -469,7 +514,10 @@ mod tests {
             assert!(!schemas.contains(&"subagent".to_string()), "{schemas:?}");
             assert!(!schemas.contains(&"write_file".to_string()), "{schemas:?}");
             assert!(!schemas.contains(&"edit_file".to_string()), "{schemas:?}");
-            assert!(!schemas.contains(&"exec_command".to_string()), "{schemas:?}");
+            assert!(
+                !schemas.contains(&"exec_command".to_string()),
+                "{schemas:?}"
+            );
         }
         let reqs = provider.requests.lock().unwrap();
         assert_eq!(reqs.len(), 4);
@@ -540,9 +588,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_tasks_with_actionable_errors() {
         let (_dir, ctx, registry, provider) = setup();
-        let (out, is_error) = registry
-            .call("subagent", &json!({"tasks": []}), &ctx)
-            .await;
+        let (out, is_error) = registry.call("subagent", &json!({"tasks": []}), &ctx).await;
         assert!(is_error);
         assert!(out.contains("Error:"), "{out}");
         assert!(out.contains("tasks 不能为空"), "{out}");
@@ -611,7 +657,11 @@ mod tests {
         register_builtin_tools(&mut registry);
         register(&mut registry, fail_provider);
         let (out, is_error) = registry
-            .call("subagent", &json!({"tasks": [{"title": "bad", "prompt": "boom"}]}), &ctx)
+            .call(
+                "subagent",
+                &json!({"tasks": [{"title": "bad", "prompt": "boom"}]}),
+                &ctx,
+            )
             .await;
         assert!(is_error, "{out}");
         assert!(out.starts_with("Error: 子智能体全部失败"), "{out}");
@@ -638,6 +688,7 @@ mod tests {
                             name: "read_file".into(),
                             arguments: json!({"path": "a.txt"}).to_string(),
                         },
+                        parsed_args: Default::default(),
                     }],
                     usage: Usage::default(),
                     stop_reason: None,
@@ -665,6 +716,8 @@ mod tests {
             .await;
         assert!(out.contains("达到轮次上限"), "{out}");
         assert!(out.contains("2 轮"), "{out}");
+        // Traceability: the summary lists the paths/tools the child touched.
+        assert!(out.contains("涉及：read_file path=a.txt"), "{out}");
     }
 
     #[tokio::test]

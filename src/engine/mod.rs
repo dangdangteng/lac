@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::llm::{AssistantResponse, DeltaKind, LlmProvider, Message, ToolCall, Usage};
 use crate::log;
-use crate::tools::{args_brief, schema_tokens, Registry, ToolContext};
+use crate::tools::{args_brief, Registry, ToolContext};
 use context::{ContextManager, ContextStats};
 
 #[derive(Debug, Clone)]
@@ -61,6 +61,12 @@ pub struct Agent {
     /// each model round and rebuild the whole string; only the skill index is
     /// appended dynamically (it can be toggled or reloaded mid-session).
     base_prompt: Arc<String>,
+    /// Cached `(skills_generation, system_tokens)` so context_stats does not
+    /// rebuild the system prompt string on every stats emission.
+    system_tokens_cache: Arc<std::sync::Mutex<Option<(u64, usize)>>>,
+    /// Optional log scope (e.g. `subagent:0:1`) so concurrent child agents'
+    /// records can be told apart in the single shared log file.
+    log_scope: Option<String>,
 }
 
 impl Agent {
@@ -77,7 +83,51 @@ impl Agent {
             tool_ctx,
             config,
             base_prompt,
+            system_tokens_cache: Arc::new(std::sync::Mutex::new(None)),
+            log_scope: None,
         }
+    }
+
+    /// Tags every log line this agent emits with `scope` (e.g. `subagent:0:1`).
+    pub fn with_log_scope(mut self, scope: impl Into<String>) -> Self {
+        self.log_scope = Some(scope.into());
+        self
+    }
+
+    /// Adds the optional `scope` field to a log payload.
+    fn tagged(&self, mut data: Value) -> Value {
+        if let Some(scope) = &self.log_scope {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("scope".into(), Value::String(scope.clone()));
+            }
+        }
+        data
+    }
+
+    fn calibration_key(&self) -> String {
+        format!(
+            "{}/{}",
+            self.config.provider_name(),
+            self.config.effective_model()
+        )
+    }
+
+    /// Token estimate of the current system prompt, cached until the skill
+    /// index generation changes (e.g. `/skills off`).
+    fn cached_system_tokens(&self) -> usize {
+        let gen = crate::skills::skills_generation();
+        let mut guard = self
+            .system_tokens_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_gen, tokens)) = *guard {
+            if cached_gen == gen {
+                return tokens;
+            }
+        }
+        let tokens = Message::system(self.system_prompt()).approx_tokens();
+        *guard = Some((gen, tokens));
+        tokens
     }
 
     pub fn system_prompt(&self) -> String {
@@ -94,10 +144,13 @@ impl Agent {
         }
     }
 
-    /// Current context budget estimate (system prompt + tool schemas + messages).
+    /// Current context budget estimate (system prompt + tool schemas + messages),
+    /// scaled by the calibration factor learned from reported `prompt_tokens`.
     pub fn context_stats(&self, messages: &[Message]) -> ContextStats {
-        let system_tokens = Message::system(self.system_prompt()).approx_tokens();
-        let tools_tokens = schema_tokens(self.registry.schemas());
+        let factor = self.tool_ctx.calibration.factor(&self.calibration_key());
+        let scale = |tokens: usize| (tokens as f64 * factor).round() as usize;
+        let system_tokens = scale(self.cached_system_tokens());
+        let tools_tokens = scale(self.registry.schema_tokens());
         let body = if messages.first().is_some_and(|m| m.role == "system") {
             &messages[1..]
         } else {
@@ -107,8 +160,9 @@ impl Agent {
             window: self.config.effective_context_window(),
             system_tokens,
             tools_tokens,
-            message_tokens: ContextManager::approx_tokens(body),
+            message_tokens: scale(ContextManager::approx_tokens(body)),
             message_count: body.len(),
+            compact: self.config.compact,
         }
     }
 
@@ -156,6 +210,7 @@ impl Agent {
                 json!({ "duration_ms": duration_ms }),
             ),
         }
+        log::flush();
         res
     }
 
@@ -175,21 +230,27 @@ impl Agent {
         let schemas = self.registry.schemas();
         // Every request also carries the tool schemas; count them so a small
         // `context_window` is not silently exceeded by fixed per-request cost.
-        let tools_tokens = schema_tokens(schemas);
+        let tools_tokens = self.registry.schema_tokens();
         let window = self.config.effective_context_window();
-        let compact = ContextManager::new(window);
         let mut stats = RunStats::default();
-        // One-shot soft warning between 65% and the 80% hard threshold; reset
-        // whenever compaction actually runs so a later growth can warn again.
-        let soft_threshold = (window as f64 * 0.65) as usize;
-        let hard_threshold = (window as f64 * 0.8) as usize;
+        // One-shot soft warning between the configured soft and hard ratios;
+        // reset whenever compaction actually runs so a later growth can warn
+        // again. Skipped entirely when automatic compaction is disabled.
+        let compact_cfg = self.config.compact;
+        let soft_threshold = compact_cfg.soft_tokens(window);
+        let hard_threshold = compact_cfg.hard_tokens(window);
         let mut soft_warned = false;
+        // (prompt_tokens, cached_tokens) of the previous request, for cache-drop attribution.
+        let mut prev_cache: Option<(u64, u64)> = None;
         let cancel = tokio::signal::ctrl_c();
 
         tokio::pin!(cancel);
         for _turn in 0..self.config.max_turns {
+            let scale = self.tool_ctx.calibration.factor(&self.calibration_key());
+            let compact = ContextManager::with_settings(window, scale, self.config.compact);
+            let tools_scaled = (tools_tokens as f64 * scale).round() as usize;
             match compact
-                .compact(messages, self.provider.as_ref(), tools_tokens)
+                .compact(messages, self.provider.as_ref(), tools_scaled)
                 .await
             {
                 Ok(Some(report)) => {
@@ -244,8 +305,12 @@ impl Agent {
                     ),
                 );
             }
-            let approx = ContextManager::approx_tokens(messages) + tools_tokens;
-            if !soft_warned && approx > soft_threshold && approx <= hard_threshold {
+            let approx = compact.scaled_tokens(messages) + tools_scaled;
+            if self.config.compact.enabled
+                && !soft_warned
+                && approx > soft_threshold
+                && approx <= hard_threshold
+            {
                 soft_warned = true;
                 log::info(
                     "context.soft_warn",
@@ -258,25 +323,29 @@ impl Agent {
                 append_tail_note(
                     messages,
                     &format!(
-                        "上下文已用约 {approx}/{window} tokens（{}%）；达到 80% 会折叠旧工具输出，超过则摘要早期对话。需要保留的细节请写入文件或最终回复",
-                        approx * 100 / window.max(1)
+                        "上下文已用约 {approx}/{window} tokens（{}%）；达到 {} 会先折叠旧工具输出，仍超则摘要早期对话。需要保留的细节请写入文件或最终回复",
+                        approx * 100 / window.max(1),
+                        context::format_ratio_percent(self.config.compact.hard_ratio),
                     ),
                 );
             }
 
-            on_event(AgentEvent::ContextStats(self.context_stats(messages)));
+            let stats_now = self.context_stats(messages);
+            let estimated_prompt = stats_now.used();
+            on_event(AgentEvent::ContextStats(stats_now));
 
             let turn = stats.turns + 1;
             let llm_started = Instant::now();
             log::info(
                 "llm.request",
-                json!({
+                self.tagged(json!({
                     "turn": turn,
                     "provider": self.config.provider_name(),
                     "model": self.config.effective_model(),
                     "messages": messages.len(),
                     "tools": schemas.len(),
-                }),
+                    "estimated_prompt_tokens": estimated_prompt,
+                })),
             );
             // Thinking travels as its own event channel (pi-style separate block):
             // it is shown to the user but never added to `messages`, so it can
@@ -294,12 +363,12 @@ impl Agent {
                     drop(delta_cb);
                     log::warn(
                         "llm.cancelled",
-                        json!({
+                        self.tagged(json!({
                             "turn": turn,
                             "duration_ms": llm_started.elapsed().as_millis() as u64,
-                        }),
+                        })),
                     );
-                    log::warn("turn.interrupted", json!({"stage": "llm"}));
+                    log::warn("turn.interrupted", self.tagged(json!({"stage": "llm"})));
                     on_event(AgentEvent::Notice("已中断当前请求".into()));
                     stats.interrupted = true;
                     return Ok(stats);
@@ -311,38 +380,104 @@ impl Agent {
                     log::error_anyhow(
                         "llm.error",
                         &err,
-                        json!({
+                        self.tagged(json!({
                             "turn": turn,
                             "provider": self.config.provider_name(),
                             "model": self.config.effective_model(),
                             "duration_ms": llm_started.elapsed().as_millis() as u64,
-                        }),
+                        })),
+                    );
+                    // Hand-off: leave an actionable note on the newest message so
+                    // the next turn knows the request failed instead of silently
+                    // losing the step. Marked transient, never persisted as user
+                    // text (an interactive session stays open on error).
+                    append_tail_note(
+                        messages,
+                        &format!(
+                            "上一次模型请求失败（第 {turn} 轮）：{}。请基于已有历史继续；如要重试，直接说明要继续的步骤",
+                            log::excerpt(&format!("{err:#}"), 240)
+                        ),
                     );
                     return Err(err);
                 }
             };
+            let hit_percent = resp.usage.cache_hit_percent();
+            let cal_key = self.calibration_key();
+            let ratio = if estimated_prompt > 0 && resp.usage.prompt_tokens > 0 {
+                resp.usage.prompt_tokens as f64 / estimated_prompt as f64
+            } else {
+                0.0
+            };
+            // Learn the estimate scale from the provider's reported usage so
+            // the 65% / 80% thresholds track reality instead of the heuristic.
+            let factor = self.tool_ctx.calibration.observe(
+                &cal_key,
+                estimated_prompt,
+                resp.usage.prompt_tokens,
+            );
             log::info(
                 "llm.response",
-                json!({
+                self.tagged(json!({
                     "turn": turn,
                     "duration_ms": llm_started.elapsed().as_millis() as u64,
                     "prompt_tokens": resp.usage.prompt_tokens,
                     "cached_tokens": resp.usage.cached_tokens,
+                    "cache_hit_percent": hit_percent,
                     "completion_tokens": resp.usage.completion_tokens,
+                    "estimated_prompt_tokens": estimated_prompt,
+                    "estimate_ratio": (ratio * 100.0).round() / 100.0,
+                    "calibration_factor": (factor * 100.0).round() / 100.0,
                     "reasoning_chars": resp.thinking.chars().count(),
                     "text_chars": resp.text.chars().count(),
                     "tool_calls": resp.tool_calls.len(),
                     "stop_reason": resp.stop_reason,
-                }),
+                })),
             );
-            if resp.truncated() {
+            if ratio > 0.0 && !(0.75..=1.33).contains(&ratio) {
+                log::warn(
+                    "token.calibration",
+                    self.tagged(json!({
+                        "turn": turn,
+                        "provider_model": cal_key,
+                        "estimated_prompt_tokens": estimated_prompt,
+                        "prompt_tokens": resp.usage.prompt_tokens,
+                        "estimate_ratio": (ratio * 100.0).round() / 100.0,
+                        "calibration_factor": (factor * 100.0).round() / 100.0,
+                    })),
+                );
+            }
+            // Cache-drop attribution: a hit that collapses between two turns with
+            // a non-shrinking prompt means the cached prefix changed (compaction,
+            // subagent scope switch, or an upstream channel change).
+            if let Some((prev_prompt, prev_cached)) = prev_cache {
+                let dropped = prev_cached > 0
+                    && resp.usage.prompt_tokens > 0
+                    && (resp.usage.cached_tokens == 0
+                        || resp.usage.cached_tokens * 100 < prev_cached * 50);
+                if dropped && resp.usage.prompt_tokens + 200 >= prev_prompt {
+                    log::warn(
+                        "llm.cache_drop",
+                        self.tagged(json!({
+                            "turn": turn,
+                            "prev_cached_tokens": prev_cached,
+                            "cached_tokens": resp.usage.cached_tokens,
+                            "prompt_tokens": resp.usage.prompt_tokens,
+                            "prev_prompt_tokens": prev_prompt,
+                            "possible_cause": "prefix mutated, compaction, subagent scope switch or upstream channel change",
+                        })),
+                    );
+                }
+            }
+            prev_cache = Some((resp.usage.prompt_tokens, resp.usage.cached_tokens));
+            let truncated = resp.truncated();
+            if truncated {
                 log::warn(
                     "llm.truncated",
-                    json!({
+                    self.tagged(json!({
                         "turn": turn,
                         "stop_reason": resp.stop_reason,
                         "text_chars": resp.text.chars().count(),
-                    }),
+                    })),
                 );
                 on_event(AgentEvent::Notice(
                     "模型输出达到 max_output_tokens 上限，本轮回答可能不完整；请分段完成或调大 max_output_tokens"
@@ -358,8 +493,93 @@ impl Agent {
             let AssistantResponse {
                 text,
                 tool_calls: calls,
+                stop_reason,
                 ..
             } = resp;
+
+            // Silent empty answer: a stop turn with neither text nor tool calls.
+            // Surface it, then make one tool-less closing request so the user
+            // does not get an empty screen with exit code 0.
+            if calls.is_empty() && text.trim().is_empty() && !truncated {
+                log::warn(
+                    "llm.empty_response",
+                    self.tagged(json!({
+                        "turn": turn,
+                        "stop_reason": stop_reason,
+                        "provider": self.config.provider_name(),
+                        "model": self.config.effective_model(),
+                    })),
+                );
+                on_event(AgentEvent::Notice(
+                    "模型本轮返回空内容（无文本、无工具调用）；正在尝试一次无工具收尾请求".into(),
+                ));
+                let mut closing = messages.clone();
+                append_tail_note(
+                    &mut closing,
+                    "上一轮没有返回任何文本或工具调用。请直接基于现有历史给出结论、已完成与未完成事项；不要再调用工具",
+                );
+                let mut closing_cb = |kind: DeltaKind, delta: &str| match kind {
+                    DeltaKind::Thinking => on_event(AgentEvent::ThinkingDelta(delta.to_string())),
+                    DeltaKind::Text => on_event(AgentEvent::TextDelta(delta.to_string())),
+                };
+                let closing_result = tokio::select! {
+                    r = self.provider.chat(&closing, &[], &mut closing_cb) => {
+                        drop(closing_cb);
+                        r
+                    }
+                    _ = &mut cancel => {
+                        drop(closing_cb);
+                        log::warn(
+                            "llm.cancelled",
+                            self.tagged(json!({"turn": turn, "stage": "empty_response_closing"})),
+                        );
+                        log::warn("turn.interrupted", self.tagged(json!({"stage": "llm"})));
+                        on_event(AgentEvent::Notice("已中断当前请求".into()));
+                        stats.interrupted = true;
+                        return Ok(stats);
+                    }
+                };
+                match closing_result {
+                    Ok(retry) => {
+                        stats.turns += 1;
+                        stats.usage.prompt_tokens += retry.usage.prompt_tokens;
+                        stats.usage.completion_tokens += retry.usage.completion_tokens;
+                        stats.usage.cached_tokens += retry.usage.cached_tokens;
+                        let closing_text = retry.text.trim().to_string();
+                        if !closing_text.is_empty() {
+                            log::info(
+                                "llm.empty_response_recovered",
+                                self.tagged(json!({
+                                    "turn": turn,
+                                    "chars": closing_text.chars().count(),
+                                })),
+                            );
+                            messages.push(Message::assistant(closing_text.clone(), None));
+                            stats.answer = closing_text;
+                            on_event(AgentEvent::ContextStats(self.context_stats(messages)));
+                            return Ok(stats);
+                        }
+                        log::warn(
+                            "llm.empty_response_retry",
+                            self.tagged(json!({ "turn": turn, "result": "empty" })),
+                        );
+                    }
+                    Err(err) => {
+                        log::error_anyhow(
+                            "llm.empty_response_retry_error",
+                            &err,
+                            self.tagged(json!({ "turn": turn })),
+                        );
+                    }
+                }
+                let fallback = "模型未返回任何内容（空回答）；可重试、切换模型或检查 provider 配置"
+                    .to_string();
+                stats.answer = fallback.clone();
+                on_event(AgentEvent::TextDelta(fallback.clone()));
+                on_event(AgentEvent::Notice(fallback));
+                return Ok(stats);
+            }
+
             messages.push(Message::assistant(
                 text.clone(),
                 if calls.is_empty() {
@@ -430,15 +650,48 @@ impl Agent {
                             Err(_) => break,
                         }
                     }
+                    let scope = self.log_scope.as_deref();
                     for (c, a) in &batch {
-                        log_tool_start(&c.id, &c.function.name, a);
+                        let brief = args_brief(a);
+                        log_tool_start_with_brief(&c.id, &c.function.name, &brief, a, scope);
                         on_event(AgentEvent::ToolStart {
                             id: c.id.clone(),
                             name: c.function.name.clone(),
-                            args_brief: args_brief(a),
+                            args_brief: brief,
                         });
                     }
-                    let futs = batch.iter().map(|(c, a)| async move {
+                    // Identical read-only calls in one batch (same tool name and
+                    // canonical args) are executed once; every call id still gets
+                    // the same result back. Worth it for a model that repeats
+                    // itself: no duplicate reads, no duplicate context payload.
+                    let mut seen: std::collections::HashMap<(String, String), usize> =
+                        std::collections::HashMap::new();
+                    let mut unique: Vec<(&ToolCall, &Value)> = Vec::with_capacity(batch.len());
+                    let mut index_of: Vec<usize> = Vec::with_capacity(batch.len());
+                    for (c, a) in batch.iter() {
+                        let key = (c.function.name.clone(), a.to_string());
+                        match seen.get(&key) {
+                            Some(&u) => index_of.push(u),
+                            None => {
+                                let u = unique.len();
+                                seen.insert(key, u);
+                                unique.push((*c, a));
+                                index_of.push(u);
+                            }
+                        }
+                    }
+                    let skipped = batch.len() - unique.len();
+                    if skipped > 0 {
+                        log::info(
+                            "tool.dedup",
+                            self.tagged(json!({
+                                "calls": batch.len(),
+                                "executed": unique.len(),
+                                "skipped": skipped,
+                            })),
+                        );
+                    }
+                    let futs = unique.iter().map(|(c, a)| async move {
                         let started = Instant::now();
                         let res = self
                             .registry
@@ -446,7 +699,7 @@ impl Agent {
                             .await;
                         (res, started.elapsed().as_millis() as u64)
                     });
-                    let results = tokio::select! {
+                    let mut results = tokio::select! {
                         r = join_all(futs) => r,
                         _ = &mut cancel => {
                             let msg = "Error: 用户中断了工具执行";
@@ -468,28 +721,55 @@ impl Agent {
                             return Ok(stats);
                         }
                     };
-                    for ((c, _), ((output, is_error), elapsed_ms)) in batch.into_iter().zip(results)
-                    {
+                    let mut remaining_uses = vec![0usize; results.len()];
+                    for &u in &index_of {
+                        remaining_uses[u] += 1;
+                    }
+                    for (bi, (c, _)) in batch.iter().enumerate() {
+                        let u = index_of[bi];
+                        let ((output, is_error), elapsed_ms) = &mut results[u];
+                        remaining_uses[u] -= 1;
+                        // Take ownership on the last consumer so a unique result is
+                        // cloned at most once (for the UI event), not twice.
+                        let owned = if remaining_uses[u] == 0 {
+                            std::mem::take(output)
+                        } else {
+                            output.clone()
+                        };
                         stats.tool_calls += 1;
-                        log_tool_end(&c.id, &c.function.name, &output, is_error, elapsed_ms);
+                        log_tool_end(
+                            &c.id,
+                            &c.function.name,
+                            &owned,
+                            *is_error,
+                            *elapsed_ms,
+                            scope,
+                        );
                         on_event(AgentEvent::ToolEnd {
                             id: c.id.clone(),
                             name: c.function.name.clone(),
-                            output: output.clone(),
-                            is_error,
+                            output: owned.clone(),
+                            is_error: *is_error,
                         });
-                        messages.push(Message::tool_result(&c.id, output));
+                        messages.push(Message::tool_result(&c.id, owned));
                     }
                     on_event(AgentEvent::ContextStats(self.context_stats(messages)));
                     idx = next;
                     continue;
                 }
 
-                log_tool_start(&call.id, &call.function.name, &args);
+                let brief = args_brief(&args);
+                log_tool_start_with_brief(
+                    &call.id,
+                    &call.function.name,
+                    &brief,
+                    &args,
+                    self.log_scope.as_deref(),
+                );
                 on_event(AgentEvent::ToolStart {
                     id: call.id.clone(),
                     name: call.function.name.clone(),
-                    args_brief: args_brief(&args),
+                    args_brief: brief,
                 });
                 let tool_started = Instant::now();
                 let result = tokio::select! {
@@ -517,7 +797,14 @@ impl Agent {
                 let (output, is_error) = result;
                 let elapsed_ms = tool_started.elapsed().as_millis() as u64;
                 stats.tool_calls += 1;
-                log_tool_end(&call.id, &call.function.name, &output, is_error, elapsed_ms);
+                log_tool_end(
+                    &call.id,
+                    &call.function.name,
+                    &output,
+                    is_error,
+                    elapsed_ms,
+                    self.log_scope.as_deref(),
+                );
                 on_event(AgentEvent::ToolEnd {
                     id: call.id.clone(),
                     name: call.function.name.clone(),
@@ -531,56 +818,157 @@ impl Agent {
         }
         log::warn(
             "turn.limit_reached",
-            json!({ "max_turns": self.config.max_turns, "tool_calls": stats.tool_calls }),
+            self.tagged(json!({
+                "max_turns": self.config.max_turns,
+                "tool_calls": stats.tool_calls,
+            })),
         );
-        on_event(AgentEvent::Notice(format!(
-            "已达到最大推理轮次 {}，任务可能未完成；可增大 max_turns 或继续补充指令",
-            self.config.max_turns
-        )));
+        // The loop may end on a tool result or a tool-only turn, leaving no
+        // final text. Ask for a hand-off summary through `complete` (the same
+        // non-streaming path context summarization uses) so the user gets a
+        // closing statement instead of only a budget notice.
+        match self.limit_handoff(messages).await {
+            Some(summary) => {
+                messages.push(Message::assistant(summary.clone(), None));
+                stats.answer = summary.clone();
+                on_event(AgentEvent::TextDelta(summary));
+                log::info(
+                    "turn.handoff",
+                    self.tagged(json!({
+                        "max_turns": self.config.max_turns,
+                        "chars": stats.answer.chars().count(),
+                    })),
+                );
+                on_event(AgentEvent::Notice(format!(
+                    "已达到最大推理轮次 {}（已生成交接总结）；可增大 max_turns 或继续补充指令",
+                    self.config.max_turns
+                )));
+            }
+            None => {
+                on_event(AgentEvent::Notice(format!(
+                    "已达到最大推理轮次 {}，任务可能未完成；可增大 max_turns 或继续补充指令",
+                    self.config.max_turns
+                )));
+            }
+        }
         stats.limit_reached = true;
         Ok(stats)
     }
+
+    /// One tool-less hand-off summary for a turn budget that ran out. Input is
+    /// bounded (recent messages up to a character budget, long tool results
+    /// capped) so the closing request never overflows the window itself.
+    async fn limit_handoff(&self, messages: &[Message]) -> Option<String> {
+        const BUDGET_CHARS: usize = 16_000;
+        const TOOL_CAP: usize = 1_200;
+        let mut input = vec![Message::system(HANDOFF_INSTRUCTION)];
+        let mut tail: Vec<Message> = Vec::new();
+        let mut budget = BUDGET_CHARS;
+        for msg in messages.iter().rev() {
+            if msg.role == "system" {
+                continue;
+            }
+            let len = msg
+                .content
+                .as_deref()
+                .map(|c| c.chars().count())
+                .unwrap_or(0);
+            if !tail.is_empty() && len > budget {
+                break;
+            }
+            let mut copy = msg.clone();
+            if copy.role == "tool" {
+                if let Some(text) = copy.content.as_mut() {
+                    if text.chars().count() > TOOL_CAP {
+                        let head: String = text.chars().take(TOOL_CAP).collect();
+                        *text = format!("{head}\n… [交接输入已截断]");
+                    }
+                }
+            }
+            budget = budget.saturating_sub(len);
+            tail.push(copy);
+            if budget == 0 {
+                break;
+            }
+        }
+        if tail.is_empty() {
+            return None;
+        }
+        tail.reverse();
+        input.extend(tail);
+        match self.provider.complete(&input).await {
+            Ok(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Ok(_) => {
+                log::warn("turn.handoff_empty", self.tagged(json!({})));
+                None
+            }
+            Err(err) => {
+                log::error_anyhow("turn.handoff_error", &err, self.tagged(json!({})));
+                None
+            }
+        }
+    }
 }
+
+const HANDOFF_INSTRUCTION: &str =
+    "请用简体中文为这个未完成的任务写一段交接总结，直接输出正文，不要续写对话。\
+格式：\n\
+已完成：\n- …\n\
+未完成与下一步：\n- …\n\
+涉及文件与命令：\n- …\n\
+关键发现或风险：\n- …\n\
+要求：只陈述对话与工具结果中确实出现过的事实，保留具体路径、命令与错误；不要编造未做过的操作。";
 
 /// Logs a tool call before execution; full arguments are only serialized when
 /// debug logging is enabled.
-fn log_tool_start(id: &str, name: &str, args: &Value) {
-    let brief = args_brief(args);
-    log::info(
-        "tool.start",
-        json!({"id": id, "name": name, "args_brief": brief}),
-    );
+fn log_tool_start_with_brief(id: &str, name: &str, brief: &str, args: &Value, scope: Option<&str>) {
+    let mut data = json!({"id": id, "name": name, "args_brief": brief});
+    if let Some(scope) = scope {
+        data["scope"] = Value::String(scope.to_string());
+    }
+    log::info("tool.start", data);
     if log::is_enabled(log::Level::Debug) {
-        log::debug(
-            "tool.args",
-            json!({"id": id, "name": name, "args": log::excerpt(&args.to_string(), 1000)}),
-        );
+        let mut data =
+            json!({"id": id, "name": name, "args": log::excerpt(&args.to_string(), 1000)});
+        if let Some(scope) = scope {
+            data["scope"] = Value::String(scope.to_string());
+        }
+        log::debug("tool.args", data);
     }
 }
 
 /// Logs the tool outcome; errors are additionally recorded at error level with
 /// a bounded excerpt of the message returned to the model.
-fn log_tool_end(id: &str, name: &str, output: &str, is_error: bool, duration_ms: u64) {
-    log::info(
-        "tool.end",
-        json!({
+fn log_tool_end(
+    id: &str,
+    name: &str,
+    output: &str,
+    is_error: bool,
+    duration_ms: u64,
+    scope: Option<&str>,
+) {
+    let mut data = json!({
+        "id": id,
+        "name": name,
+        "is_error": is_error,
+        "duration_ms": duration_ms,
+        "output_bytes": output.len(),
+    });
+    if let Some(scope) = scope {
+        data["scope"] = Value::String(scope.to_string());
+    }
+    log::info("tool.end", data);
+    if is_error {
+        let mut data = json!({
             "id": id,
             "name": name,
-            "is_error": is_error,
             "duration_ms": duration_ms,
-            "output_bytes": output.len(),
-        }),
-    );
-    if is_error {
-        log::error(
-            "tool.error",
-            json!({
-                "id": id,
-                "name": name,
-                "duration_ms": duration_ms,
-                "error": log::excerpt(output, 2000),
-            }),
-        );
+            "error": log::excerpt(output, 2000),
+        });
+        if let Some(scope) = scope {
+            data["scope"] = Value::String(scope.to_string());
+        }
+        log::error("tool.error", data);
     }
 }
 
@@ -639,17 +1027,23 @@ fn git_branch(workdir: &Path) -> Option<String> {
 
 /// Appends a one-line hint to the newest message (when it is a user turn or a
 /// tool result) so it does not rewrite any earlier cached prefix. Falls back to
-/// pushing a user message if the tail is an assistant message.
-fn append_tail_note(messages: &mut Vec<Message>, note: &str) {
+/// pushing a user message if the tail is an assistant message. Hints are
+/// marked transient so they are stripped before persistence (see
+/// [`crate::llm::TRANSIENT_NOTE_MARKER`]).
+pub(crate) fn append_tail_note(messages: &mut Vec<Message>, note: &str) {
     if let Some(last) = messages.last_mut() {
         if last.role == "user" || last.role == "tool" {
             last.content
                 .get_or_insert_with(String::new)
-                .push_str(&format!("\n\n[系统提示] {note}"));
+                .push_str(&format!("{}{note}", crate::llm::TRANSIENT_NOTE_MARKER));
+            last.invalidate_tokens();
             return;
         }
     }
-    messages.push(Message::user(format!("[系统提示] {note}")));
+    messages.push(Message::user(format!(
+        "{}{note}",
+        crate::llm::TRANSIENT_NOTE_MARKER
+    )));
 }
 
 fn render_base_prompt(config: &Config, registry: &Registry) -> String {
@@ -893,6 +1287,7 @@ mod tests {
                 name: name.into(),
                 arguments: "{}".into(),
             },
+            parsed_args: Default::default(),
         }
     }
 
@@ -1151,7 +1546,7 @@ mod tests {
         let text = user.content.as_deref().unwrap();
         assert!(text.contains("[系统提示] 本任务剩余 3 轮"), "{text}");
         // The original prompt text is still there, only extended at the tail.
-        assert!(text.starts_with("hi\n\n[系统提示]"), "{text}");
+        assert!(text.starts_with("hi\n\n\u{2063}[系统提示]"), "{text}");
     }
 
     #[tokio::test]
@@ -1211,6 +1606,7 @@ mod tests {
                                 name: "read_file".into(),
                                 arguments: "{not json".into(),
                             },
+                            parsed_args: Default::default(),
                         }],
                         usage: Usage::default(),
                         stop_reason: None,
@@ -1322,8 +1718,7 @@ mod tests {
         let base_reqs = run_recording(dir.path(), 24, 128_000).await;
         let mut registry = Registry::new();
         crate::tools::register_builtin_tools(&mut registry);
-        let approx =
-            ContextManager::approx_tokens(&base_reqs[1]) + schema_tokens(registry.schemas());
+        let approx = ContextManager::approx_tokens(&base_reqs[1]) + registry.schema_tokens();
         // 72% of the window: above the 65% soft threshold, below the 80% hard one.
         let window = (approx * 100 / 72).max(1);
         let reqs = run_recording(dir.path(), 24, window).await;
@@ -1355,6 +1750,67 @@ mod tests {
             .starts_with("hi"));
     }
 
+    #[tokio::test]
+    async fn disabled_compact_keeps_history_untouched_and_skips_soft_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x".repeat(40_000)).unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = RecordingProvider {
+            requests: requests.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let agent = test_agent(
+            dir.path(),
+            Box::new(provider),
+            Config {
+                context_window: Some(2_000),
+                max_turns: 4,
+                compact: crate::config::CompactConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut messages = vec![Message::user("hi")];
+        let mut notices = Vec::new();
+        agent
+            .run(&mut messages, &mut |ev| {
+                if let AgentEvent::Notice(n) = ev {
+                    notices.push(n);
+                }
+            })
+            .await
+            .unwrap();
+        let reqs = requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "no summary request when compaction is off");
+        assert!(messages.iter().all(|m| !m
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("[历史对话摘要]")));
+        let tool_text = reqs[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap();
+        assert!(
+            tool_text.len() > 30_000,
+            "tool output must stay unfolded, got {} bytes",
+            tool_text.len()
+        );
+        assert!(!reqs[1].iter().any(|m| {
+            m.content
+                .as_deref()
+                .unwrap_or("")
+                .contains("[系统提示] 上下文已用约")
+        }));
+        assert!(notices.iter().all(|n| !n.contains("折叠")), "{notices:?}");
+        assert!(!agent.context_stats(&messages).compact.enabled);
+    }
+
     fn test_agent(
         workdir: &std::path::Path,
         provider: Box<dyn LlmProvider>,
@@ -1379,6 +1835,7 @@ mod tests {
                 name: name.into(),
                 arguments: args.to_string(),
             },
+            parsed_args: Default::default(),
         }
     }
 
@@ -1591,5 +2048,307 @@ mod tests {
         assert!(prompt.contains("未注入：超出项目指令字符预算"));
         assert!(prompt.contains(&b.display().to_string()));
         assert!(!prompt.contains("B-RULE\nB-RULE"));
+    }
+
+    #[test]
+    fn transient_tail_notes_are_stripped_before_persisting() {
+        let mut msgs = vec![
+            Message::user("hi"),
+            Message::assistant("", Some(vec![call("a", "read_file")])),
+            Message::tool_result("a", "content"),
+        ];
+        append_tail_note(&mut msgs, "这是最后一轮：不要再调用工具");
+        let text = msgs[2].content.as_deref().unwrap();
+        assert!(text.ends_with("不要再调用工具"), "{text}");
+        assert!(text.starts_with("content"));
+        assert!(text.contains(crate::llm::TRANSIENT_NOTE_MARKER));
+        let persisted = crate::llm::persistable_messages(&msgs);
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[2].content.as_deref(), Some("content"));
+
+        // Legacy (pre-1.0.26) plain hints are stripped as well.
+        let mut legacy = Message::user(
+            "do it\n\n[系统提示] 本任务剩余 3 轮模型调用（max_turns=3）；若任务尚未完成",
+        );
+        assert!(legacy.strip_transient());
+        assert_eq!(legacy.content.as_deref(), Some("do it"));
+    }
+
+    struct EmptyThenTextProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        tools_seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for EmptyThenTextProvider {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            tools: &[crate::llm::ToolSchema],
+            on_delta: &mut (dyn FnMut(DeltaKind, &str) + Send),
+        ) -> anyhow::Result<AssistantResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.tools_seen.lock().unwrap().push(tools.len());
+            if n == 0 {
+                Ok(AssistantResponse {
+                    text: String::new(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    stop_reason: Some("stop".into()),
+                })
+            } else {
+                // Closing request must carry the transient hint on the tail.
+                let tail = messages
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
+                assert!(tail.contains("没有返回任何文本"), "{tail}");
+                on_delta(DeltaKind::Text, "收尾总结");
+                Ok(AssistantResponse {
+                    text: "收尾总结".into(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    stop_reason: Some("stop".into()),
+                })
+            }
+        }
+
+        async fn complete(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_answer_triggers_one_tool_less_closing_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = EmptyThenTextProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            tools_seen: tools_seen.clone(),
+        };
+        let agent = test_agent(
+            dir.path(),
+            Box::new(provider),
+            Config {
+                max_turns: 4,
+                ..Default::default()
+            },
+        );
+        let mut messages = vec![Message::user("hi")];
+        let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notices_c = notices.clone();
+        let stats = agent
+            .run(&mut messages, &mut |ev| {
+                if let AgentEvent::Notice(n) = ev {
+                    notices_c.lock().unwrap().push(n);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(stats.answer, "收尾总结");
+        let seen = tools_seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one closing request expected");
+        assert!(seen[0] > 0, "main request carries tools");
+        assert_eq!(seen[1], 0, "closing request must have no tools");
+        assert!(
+            notices.lock().unwrap().iter().any(|n| n.contains("空内容")),
+            "empty answer must be surfaced"
+        );
+        // History ends with the recovered answer, no empty assistant message.
+        let last = messages.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        assert_eq!(last.content.as_deref(), Some("收尾总结"));
+    }
+
+    struct FailingProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingProvider {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[crate::llm::ToolSchema],
+            _on_delta: &mut (dyn FnMut(DeltaKind, &str) + Send),
+        ) -> anyhow::Result<AssistantResponse> {
+            Err(anyhow::anyhow!("boom upstream"))
+        }
+        async fn complete(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_error_leaves_a_transient_handoff_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = test_agent(dir.path(), Box::new(FailingProvider), Config::default());
+        let mut messages = vec![Message::user("hi")];
+        let err = agent.run(&mut messages, &mut |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("boom upstream"));
+        let tail = messages.last().unwrap().content.as_deref().unwrap();
+        assert!(tail.contains("上一次模型请求失败"), "{tail}");
+        assert!(tail.contains("boom upstream"), "{tail}");
+        assert!(tail.contains(crate::llm::TRANSIENT_NOTE_MARKER), "{tail}");
+        // Persisting strips the hand-off, keeping the history clean for resume.
+        let persisted = crate::llm::persistable_messages(&messages);
+        assert_eq!(persisted.last().unwrap().content.as_deref(), Some("hi"));
+    }
+
+    struct LoopWithComplete {
+        complete_requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for LoopWithComplete {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[crate::llm::ToolSchema],
+            _on_delta: &mut (dyn FnMut(DeltaKind, &str) + Send),
+        ) -> anyhow::Result<AssistantResponse> {
+            Ok(AssistantResponse {
+                text: String::new(),
+                thinking: String::new(),
+                tool_calls: vec![tool_call(
+                    "r",
+                    "read_file",
+                    serde_json::json!({"path": "a.txt"}),
+                )],
+                usage: Usage::default(),
+                stop_reason: Some("tool_calls".into()),
+            })
+        }
+        async fn complete(&self, messages: &[Message]) -> anyhow::Result<String> {
+            self.complete_requests
+                .lock()
+                .unwrap()
+                .push(messages.to_vec());
+            Ok("交接总结".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn limit_reached_adds_a_handoff_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = LoopWithComplete {
+            complete_requests: seen.clone(),
+        };
+        let agent = test_agent(
+            dir.path(),
+            Box::new(provider),
+            Config {
+                max_turns: 1,
+                ..Default::default()
+            },
+        );
+        let mut messages = vec![Message::user("查一下")];
+        let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notices_c = notices.clone();
+        let stats = agent
+            .run(&mut messages, &mut |ev| {
+                if let AgentEvent::Notice(n) = ev {
+                    notices_c.lock().unwrap().push(n);
+                }
+            })
+            .await
+            .unwrap();
+        assert!(stats.limit_reached);
+        assert_eq!(stats.answer, "交接总结");
+        let last = messages.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        assert_eq!(last.content.as_deref(), Some("交接总结"));
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0][0].role, "system");
+        assert!(reqs[0][0].content.as_deref().unwrap().contains("交接总结"));
+        assert!(
+            notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.contains("已生成交接总结")),
+            "{:?}",
+            notices.lock().unwrap()
+        );
+    }
+
+    struct DuplicateReadsProvider {
+        turns: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DuplicateReadsProvider {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[crate::llm::ToolSchema],
+            _on_delta: &mut (dyn FnMut(DeltaKind, &str) + Send),
+        ) -> anyhow::Result<AssistantResponse> {
+            let n = self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(AssistantResponse {
+                    text: String::new(),
+                    thinking: String::new(),
+                    tool_calls: vec![
+                        tool_call("d1", "read_file", serde_json::json!({"path": "a.txt"})),
+                        tool_call("d2", "read_file", serde_json::json!({"path": "a.txt"})),
+                    ],
+                    usage: Usage::default(),
+                    stop_reason: None,
+                })
+            } else {
+                Ok(AssistantResponse {
+                    text: "ok".into(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    stop_reason: None,
+                })
+            }
+        }
+        async fn complete(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_read_only_calls_share_one_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        let provider = DuplicateReadsProvider {
+            turns: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let agent = test_agent(dir.path(), Box::new(provider), Config::default());
+        let mut messages = vec![Message::user("read twice")];
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (starts_c, ends_c) = (starts.clone(), ends.clone());
+        agent
+            .run(&mut messages, &mut move |ev| match ev {
+                AgentEvent::ToolStart { id, name, .. } => {
+                    starts_c.lock().unwrap().push((id, name));
+                }
+                AgentEvent::ToolEnd { id, output, .. } => {
+                    ends_c.lock().unwrap().push((id, output));
+                }
+                _ => {}
+            })
+            .await
+            .unwrap();
+        // Both call ids are announced and answered in order with one result.
+        assert_eq!(starts.lock().unwrap().len(), 2);
+        let ends = ends.lock().unwrap();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0].0, "d1");
+        assert_eq!(ends[1].0, "d2");
+        assert_eq!(ends[0].1, ends[1].1);
+        assert!(ends[0].1.contains("alpha"), "{}", ends[0].1);
+        let tool_msgs: Vec<_> = messages.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("d1"));
+        assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("d2"));
     }
 }

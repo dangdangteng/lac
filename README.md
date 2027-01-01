@@ -2,13 +2,13 @@
 
 一个用 Rust 写的终端编码代理（CLI Coding Agent）：多 Provider 流式对话 + 工具调用（文件 / 搜索 / Shell / MCP）+ 分级权限审批 + 会话存档，自带 ratatui 全屏 TUI 与行内（inline）两种界面。
 
-> 当前版本：1.0.25（与 `Cargo.toml` / `lac --version` / 发行包名一致，打包由 `package.sh` 自动读取版本号）
+> 当前版本：1.0.29（与 `Cargo.toml` / `lac --version` / 发行包名一致，打包由 `package.sh` 自动读取版本号）
 
 - **单二进制、单 crate**：`cargo build --release` 即得 `lac`
 - **四种模型接入**：任意 OpenAI 兼容端点、Anthropic、Ollama 本地模型、Magpie 本地网关（自动发现地址，用量归属 `lac`）
 - **6 个核心内置工具 + 只读研究子智能体 + MCP 动态扩展**：`read_file` / `write_file` / `edit_file`、`search`（列文件 + 正则搜索）、`exec_command`（Shell 与 git 等命令）、`skill`，另含只读编排工具 `subagent`（并行隔离调查，不改文件、不可递归），并可挂载 MCP 工具
 - **思考过程可见且与回答隔离**：流式识别 OpenAI 兼容的 `reasoning_content` / `reasoning`、Anthropic 的 `thinking_delta`、Ollama 的 `thinking`，存入独立的 `thinking` 侧信道（参考 pi 的 typed thinking block），inline 以暗色「✎ 思考」输出，TUI 独立展示并可折叠（思考正文统一蓝色斜体 Markdown，代码块保留语法高亮，与默认颜色的回答正文清晰区分）；思考不拼入回答文本、不回传模型、不落盘（不占后续 token，也不破坏缓存前缀）；stdout 非 TTY（重定向 / 管道 / 被其他代理调用）时 stdout 只输出最终回答文本，思考与工具轨迹走 stderr
-- **缓存优先与多实例**：lac 负责高效（小请求体、稳定前缀、会话亲和），模型负责准确率；历史在低于 80% 窗口时保持 append-only 不重写前缀，统计并显示缓存命中；`--instance <name>`（或 `LAC_INSTANCE`）区分多开的实例
+- **缓存优先与多实例**：lac 负责高效（小请求体、稳定前缀、会话亲和），模型负责准确率；历史在低于自动压缩阈值时保持 append-only 不重写前缀，统计并显示缓存命中；上下文压缩的开关与 3 个压缩比可配置（`[compact]`），`--instance <name>`（或 `LAC_INSTANCE`）区分多开的实例
 - **技能系统（渐进式披露）**：系统提示只放一行索引，任务匹配时用 `skill` 工具按需加载正文，兼顾能力与 token 损耗；内置 6 个技能，支持全局 / 项目 / 自定义目录覆盖
 - **人在回路的安全模型**：只读自动放行；写/执行按 `prompt / auto / strict` 审批，审批弹窗直接展示 diff 或写入内容预览
 - **TUI**：Markdown 渲染、代码块语法高亮、思考过程蓝色斜体独立配色（代码块保留高亮）与回答区分、长内容按可视行滚动（`PgUp` / `PgDn` / 鼠标滚轮，标题显示当前范围/总行数）、顶部实时显示上下文用量与占比、工具调用默认折叠可展开、`Tab` / `Shift+Tab` 在所有工具调用与思考项间循环跳转、流式输出、权限弹窗、会话恢复回显
@@ -289,7 +289,7 @@ lac help tools       # 主题：tools keys slash config security mcp sessions sk
 
 **恢复回显**：`--resume` 或 `/resume` 后，历史对话与工具调用会以折叠形式回显在消息区（思考内容不落盘，不参与回显）。
 
-**上下文状态栏**：TUI 顶部标题栏实时显示 `上下文:对话/窗口 (占比) · 固定XX`（例如 `上下文:12k/128k (9.4%) · 固定3.2k`），其中「对话」只统计消息历史，系统提示 + 工具 schema 作为固定开销单列，因此 `/context clear` 后显示 `上下文:0/... (0.0%) · 固定3.2k` 而不会误以为清空失败；窗口默认按当前模型自动推断，在用户提交、模型流式输出、工具结果、上下文压缩/清空/导出、恢复会话等时更新；总占比达到 65% 变黄（软提醒阈值），达到 80% 变红（自动压缩阈值）。
+**上下文状态栏**：TUI 顶部标题栏实时显示 `上下文:对话/窗口 (占比) · 固定XX`（例如 `上下文:12k/128k (9.4%) · 固定3.2k`），其中「对话」只统计消息历史，系统提示 + 工具 schema 作为固定开销单列，因此 `/context clear` 后显示 `上下文:0/... (0.0%) · 固定3.2k` 而不会误以为清空失败；窗口默认按当前模型自动推断，在用户提交、模型流式输出、工具结果、上下文压缩/清空/导出、恢复会话等时更新；总占比达到 `soft_ratio` 变黄（默认 65%）、达到 `hard_ratio` 变红（默认 80%）；`/compact off` 关闭自动压缩后标题栏追加「压缩:关」。
 
 **其他**：支持括号粘贴（多行文本自动压成单行）；中文输入按显示宽度对齐光标；`Ctrl+C` 中断后会修复历史并保存已完成进度，可直接继续提问。
 
@@ -311,7 +311,9 @@ TUI 与 inline REPL 共用。输入 `/` 后按 `Tab` 自动补全并循环切换
 | `/context clear` | 清空上下文，后续对话不再依赖之前的消息（效果同 `/new`） |
 | `/context compact` | 压缩上下文，后续对话使用压缩后的摘要/折叠结果（效果同 `/compact`） |
 | `/context export [path]` | 导出当前上下文为 Markdown（默认 `.lac/context.md`，受工作区边界约束），后续对话中让模型参考该文件即可 |
-| `/compact` | 手动强制压缩上下文（立即压缩，不等待 80% 阈值；输出压缩前后 tokens 占比） |
+| `/compact` | 手动强制压缩上下文（立即压缩，不等自动压缩阈值；输出压缩前后 tokens 占比） |
+| `/compact on\|off` | 开启 / 关闭当前对话的自动上下文压缩（不写回配置文件；关闭后不自动折叠/摘要也不发软提醒，手动 `/compact` 仍可用） |
+| `/compact status` | 查看当前对话的自动压缩开关与 3 个压缩比 |
 | `/model [name]` | 查看 / 切换模型（即时生效） |
 | `/provider [name]` | 查看 / 切换 `openai` / `anthropic` / `ollama` / `magpie` |
 | `/approval [mode]` | 查看 / 切换 `prompt` / `auto` / `strict` |
@@ -336,7 +338,7 @@ TUI 与 inline REPL 共用。输入 `/` 后按 `Tab` 自动补全并循环切换
 | `search` | read | `mode="content"`（默认）按正则搜内容，输出 `文件:行:内容`；`literal=true` 切字面量（搜 `foo[0]`、`->` 等无需转义）；`glob` 同时按文件名与相对路径过滤（如 `*.rs`、`src/**/*.rs`）；`context`（0–3）附带命中前后各 N 行（上下文行写作 `文件:行-内容`，相邻命中按 文件+行号 去重）；`mode="files"` 按 glob 列文件。跳过 `.git`/`target`/`node_modules`/`.lac`/`dist`/`.venv`/`build`/`out`/`.next`/`__pycache__`/`vendor`/`coverage` 等构建目录，以及搜索根 `.gitignore` 中的目录级规则；跳过二进制与大文件，单行超过 300 字符记 `…`；`max_results` 默认 content 100 / files 200，上限按命中行数计（上下文行不占用配额） |
 | `exec_command` | execute | `sh -c` 执行，可选 `cwd` 与 `timeout_secs`（不超过 `shell_timeout_secs`）；独立进程组，超时/中断会终止整棵进程树；stdout/stderr 共享同一输出字节预算（小流先保完整，避免 stderr 被二次截断），超时回传超时前输出片段；非零退出在界面与日志中标为失败（回传文本仍含退出码/stdout/stderr）；git 操作也走这里 |
 | `skill` | read | 按名称加载技能正文（先看系统提示中的技能索引；同一技能只加载一次，重复调用只返回一句提示）；`{"action":"list"}`（可加 `query`）列出全部技能名，作为索引超预算时的自查兜底 |
-| `subagent` | read | 只读研究子智能体编排：`tasks` 接受 1–4 个独立调查任务并行执行，各自隔离消息上下文与技能加载状态，只可调用只读子集（`read_file`/`search`/`skill`，不修改文件、不可递归）；子智能体轮次 ≤ min(`max_turns`, 8)，全局并发上限 4；结果汇总每个任务的标题、轮次、工具调用、tokens 与结论，按 `max_tool_output_bytes` 公平截断；全部失败时以 `Error:` 回传并标为失败。适合多模块排查、大范围定位与多方案调研，避免原始输出撑满主上下文 |
+| `subagent` | read | 只读研究子智能体编排：`tasks` 接受 1–4 个独立调查任务并行执行，各自隔离消息上下文与技能加载状态，只可调用只读子集（`read_file`/`search`/`skill`，不修改文件、不可递归）；子智能体轮次 ≤ min(`max_turns`, 8)，全局并发上限 4；结果汇总每个任务的标题、轮次、工具调用、tokens、结论与「涉及」工具/路径摘要，按 `max_tool_output_bytes` 公平截断；子智能体模型请求使用派生的 Magpie 亲和作用域，日志带 `scope`；全部失败时以 `Error:` 回传并标为失败。适合多模块排查、大范围定位与多方案调研，避免原始输出撑满主上下文 |
 | `mcp__<server>__<tool>` | execute | 来自 stdio MCP server 的远程工具 |
 
 > `subagent` 内部子智能体的 token 用量单独统计在结果行中，不计入父会话的 `Usage` / 上下文占比；子智能体消息不写入会话文件。父任务被中断（Ctrl+C）时子任务随异步 future 一并取消。
@@ -468,7 +470,11 @@ when: 发布 / release / 上线    # 进入索引，可省略
 | `api_key` | 空 | 建议改用环境变量 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `MAGPIE_API_KEY` |
 | `base_url` | Provider 默认 | 自定义端点 |
 | `max_turns` | `24` | 单次任务最大推理轮次 |
-| `context_window` | 按模型自动推断 | 可选显式覆盖；留空/注释时按当前 `provider/model` 推断（`gpt-4o` 128k、Claude 200k、`qwen2.5-coder` 32k、`group/freeauto` 1m，未识别模型保守 32k）；低于 80% 时保持历史前缀稳定（提高 prompt 缓存命中），超 80% 才折叠旧工具输出并按需摘要压缩 |
+| `context_window` | 按模型自动推断 | 可选显式覆盖；留空/注释时按当前 `provider/model` 推断（`gpt-4o` 128k、Claude 200k、`qwen2.5-coder` 32k、`group/freeauto` 1m，未识别模型保守 32k）；低于 `hard_ratio`（默认 80%）时保持历史前缀稳定（提高 prompt 缓存命中），超过才折叠旧工具输出并按需摘要压缩 |
+| `[compact] enabled` | `true` | 当前对话是否自动压缩上下文；`false` 时跳过自动折叠/摘要与软提醒（手动 `/compact` 仍可用）；会话内可用 `/compact on\|off` 临时切换 |
+| `[compact] soft_ratio` | `0.65` | 压缩比 1：软提醒阈值（占 `context_window` 比例，范围 `(0, 1]`，需 `<= hard_ratio`） |
+| `[compact] hard_ratio` | `0.80` | 压缩比 2：自动折叠/摘要阈值（占 `context_window` 比例，范围 `(0, 1]`） |
+| `[compact] keep_ratio` | `0.50` | 压缩比 3：摘要后原样保留最近消息的比例（范围 `(0, 1)`；`0.50` 即保留最新一半）；比例非法时启动报错 |
 | `instructions_max_chars` | `4000` | 单个项目指令文件最多注入的字符数（0 表示不注入） |
 | `instructions_total_max_chars` | `6000` | 所有项目指令文件合计注入上限 |
 | `max_output_tokens` | `8192` | 单次回复上限 |
@@ -508,18 +514,25 @@ env = { SOME_KEY = "value" }
 
 - 系统提示词**不落盘**：静态部分启动时生成并缓存，每轮只按当前技能开关追加索引。
 - 模型报错、用户中断的轮次同样会保存已完成的消息，下次可无缝续聊。
+- 一次性尾部提示（剩余轮次、上下文提醒、最后一轮、失败交接、空回答收尾）带 transient 标记，**落盘前剥离**；旧版会话里已写入的这类提示在恢复时一并剥离，不会当作你说过的话回放。
 - 历史在每次调用模型前自动修复（补齐缺失的工具结果、丢弃孤儿结果），中断后的会话不会因 API 校验失败而报废。
 
-**上下文压缩与缓存策略**（`engine/context.rs`，每次推理前检查）：
+**上下文压缩与缓存策略**（`engine/context.rs`，每次推理前检查；开关与 3 个压缩比由 `[compact]` 配置，默认 软提醒 65% / 自动压缩 80% / 摘要保留 50%）：
 
-- **前缀稳定优先**：低于 80% 窗口时完全不改写旧消息，保持 append-only 的 system / tools / 历史前缀，让同一会话的上游 KV / prompt 缓存每轮持续命中；lac 负责高效（小请求、稳定前缀、缓存命中），模型负责准确率。
-- 超过 `context_window` 的 80% 才触发压缩：
+- **当前对话开关**：`[compact] enabled`（默认 `true`）或会话内 `/compact on|off` 控制当前对话是否自动压缩；关闭后不发软提醒、不折叠、不摘要（`/context stats` 显示「自动压缩：关闭」，TUI 标题栏追加「压缩:关」），手动 `/compact` 仍可立即压缩。
+- **前缀稳定优先**：低于 `hard_ratio`（默认 80%）窗口时完全不改写旧消息，保持 append-only 的 system / tools / 历史前缀，让同一会话的上游 KV / prompt 缓存每轮持续命中；lac 负责高效（小请求、稳定前缀、缓存命中），模型负责准确率。
+- 上下文超过 `context_window` 的 `hard_ratio` 才触发压缩：
   1. 折叠较早的工具输出（保留首尾，中间标注折叠字符数）；已加载的技能正文不折叠；
-  2. 仍超限时调用模型把前半段对话压成结构化检查点（目标 / 约束与偏好 / 已完成 / 关键决策与发现 / 涉及文件 / 待办与下一步 / 关键上下文），以 `[历史对话摘要]` 放回历史；摘要请求本身也会把被摘要的长工具结果截断到上限，保留的尾部用 `split_off` 移动不克隆；
-  3. 切分点保证落在 `user` 消息上，不会拆散 `tool_calls` 与工具结果。
-- 每轮统计并展示缓存命中（`cached_tokens` / `prompt_tokens`），同时写入 `llm.response` 与 `turn.end` 日志；read_file 输出分页等稳定内容不包含时间戳，避免前缀无谓变化。
+  2. 仍超限时按 `keep_ratio`（默认 50%）保留最新的消息，调用模型把更早的对话压成结构化检查点（目标 / 约束与偏好 / 已完成 / 关键决策与发现 / 涉及文件 / 待办与下一步 / 关键上下文），以 `[历史对话摘要]` 放回历史；摘要请求本身也会把被摘要的长工具结果截断到上限，保留的尾部用 `split_off` 移动不克隆；
+  3. 切分点保证落在 `user` 消息上，不会拆散 `tool_calls` 与工具结果（保留比例落在非 user 位置时自动对齐到相邻 user 边界）。
+- 每轮统计并展示缓存命中（`cached_tokens` / `prompt_tokens`），`llm.response` 记录 `cache_hit_percent`、本地估算 `estimated_prompt_tokens` 与 `estimate_ratio`；命中骤降时记 `llm.cache_drop` 并给出可能原因（前缀被改写 / 压缩 / 子智能体切换通道 / 上游通道变化）；read_file 输出分页等稳定内容不包含时间戳，避免前缀无谓变化。
+- **估算自校准**：按 `provider/model` 学习 `prompt_tokens / 本地估算` 的指数滑动均值（至少 2 个样本才生效，系数限制在 0.5–2.0），软提醒/自动压缩阈值与 `/context stats` 都用校准后的估算，避免高估提前压缩（缓存失效）或低估顶到窗口。
+- 折叠旧工具输出时标记会写明来源工具与参数（如 `read_file path=src/main.rs`）并提示「需要时用 read_file/search 重新获取」；子智能体的每次模型/工具调用日志带 `scope: subagent:<call>:<index>`，且使用独立的 Magpie 亲和作用域（`<父会话>-sub<call>-<index>`），不会和父会话抢同一条上游缓存通道。
+- 模型返回空内容（无文本、无工具调用、非截断）时发 `Notice`、记 `llm.empty_response`，并自动发起一次不带工具的收尾请求；仍为空则把可操作的兜底说明作为回答输出。
+- 轮次用尽（`limit_reached`）且没有最终文本时，用非流式 `complete` 生成一次交接总结（已完成 / 未完成与下一步 / 涉及文件与命令 / 风险），记 `turn.handoff`。
+- 同批只读调用里工具名与参数完全相同的项只执行一次（`tool.dedup`），每条 call id 仍各自回填同一结果。
 
-`/context stats`（或直接 `/context`）查看当前窗口（按当前模型推断或显式 `context_window` 配置，例如 `1000000` 显示为 `1m`）、对话消息占比、固定开销（系统提示 + 工具 schema）与合计剩余量、阈值状态；`/compact` 或 `/context compact` 手动强制压缩（低于 80% 阈值也会立即执行，后续对话直接使用压缩后的摘要/折叠上下文）；`/context clear` 清空上下文与会话，后续对话不再依赖旧消息（头部对话用量归零，固定开销仍单列显示）；`/context export [path]` 将上下文导出为 Markdown（默认 `.lac/context.md`），后续对话中让模型参考该文件即可。
+`/context stats`（或直接 `/context`）查看当前窗口（按当前模型推断或显式 `context_window` 配置，例如 `1000000` 显示为 `1m`）、对话消息占比、固定开销（系统提示 + 工具 schema）与合计剩余量、自动压缩开关与 3 个压缩比、阈值状态；`/compact` 或 `/context compact` 手动强制压缩（低于自动压缩阈值、甚至关闭自动压缩时也会立即执行，后续对话直接使用压缩后的摘要/折叠上下文）；`/compact on|off|status` 会话内切换开关或查看压缩比（不写回配置文件，日志记 `compact.toggle`）；`/context clear` 清空上下文与会话，后续对话不再依赖旧消息（头部对话用量归零，固定开销仍单列显示）；`/context export [path]` 将上下文导出为 Markdown（默认 `.lac/context.md`），后续对话中让模型参考该文件即可。
 
 ### 多实例并行
 
@@ -565,7 +578,7 @@ src/
 │   └── help.rs      内置主题帮助
 ├── engine/
 │   ├── mod.rs       Agent（静态 system prompt 缓存 + 日期/git 分支快照、ReAct 循环、只读工具并行批、尾部预算提示、取消、repair_history、思考流事件）
-│   └── context.rs   缓存友好的上下文压缩（纯算术 token 估算；80% 阈值前不改写前缀，之后折叠旧输出/结构化摘要、移动尾部、保护技能正文）
+│   └── context.rs   缓存友好的上下文压缩（纯算术 token 估算；配置的自动压缩阈值前不改写前缀，之后折叠旧输出/结构化摘要、按 keep_ratio 保留尾部、保护技能正文）
 ├── llm/
 │   ├── mod.rs       Message/ToolCall/ToolSchema/Usage（含 cached_tokens）/LlmProvider、DeltaKind（Text/Thinking）、LineBuffer（UTF-8 安全按行解码）、借用式请求负载、Magpie provider 构建与共享 HTTP 客户端（User-Agent `lac/<版本>`）
 │   ├── openai.rs    OpenAI 兼容（SSE，兼容非流式回退，借用结构一次序列化；解析 reasoning_content/reasoning；Magpie 复用并附加调用方标识头、会话亲和头与 x-lac-instance）
@@ -586,14 +599,14 @@ src/
     └── markdown.rs  Markdown → ratatui 行，syntect 代码高亮，思考正文统一着色
 ```
 
-性能要点：请求热路径不重复序列化整段历史（`approx_tokens` 纯算术、ASCII 约 4 字节/token、非 ASCII 按 1 token/字保守估算，并把工具 schema 计入窗口判断）；system prompt 静态部分只渲染一次（含启动时的日期与 git 分支快照、项目指令只在启动时读一次并受字符预算裁剪，不在每轮重读），每轮仅追加动态技能索引；轮次与上下文预算提示（剩余 ≤3 轮、65% 软提醒）只追加在最新消息尾部，不改写前缀；Magpie 请求带会话亲和头固定上游通道以命中 prompt 缓存，并在低于 80% 窗口时保持历史 append-only 不破坏缓存前缀；思考走独立 `thinking` 侧信道（`AssistantResponse.thinking`）只流式展示、不拼入回答、不进入历史；非 TTY 时 stdout 仅输出答案文本；内置工具缩减为 6 个核心工具（schema 约 2.7KB）并在进程内缓存一次；流式响应按完整行增量解析，不在 chunk 上做有损解码、不逐行搬移缓冲；同轮只读工具并发执行且文件 I/O 不占用异步任务线程；工具输出原地截断、审批预览只为写/执行类构建；TUI 空闲零重绘、流式输出按 tick 合批、工具结果按 `id` 匹配并 move 进界面项；长输出工具只保留上限内字节，溢出部分读出即丢，不常驻内存。日志只在操作/报错节点写入（流式 token 不写日志），禁用时一次原子读即返回，`debug` 级工具参数仅在开启 debug 时才构造。
+性能要点：请求热路径不重复序列化整段历史（`approx_tokens` 纯算术、ASCII 约 4 字节/token、非 ASCII 按 1 token/字保守估算，并把工具 schema 计入窗口判断）；system prompt 静态部分只渲染一次（含启动时的日期与 git 分支快照、项目指令只在启动时读一次并受字符预算裁剪，不在每轮重读），每轮仅追加动态技能索引；轮次与上下文预算提示（剩余 ≤3 轮、软提醒）只追加在最新消息尾部，不改写前缀；Magpie 请求带会话亲和头固定上游通道以命中 prompt 缓存，并在低于 `hard_ratio`（默认 80%）时保持历史 append-only 不破坏缓存前缀；思考走独立 `thinking` 侧信道（`AssistantResponse.thinking`）只流式展示、不拼入回答、不进入历史；非 TTY 时 stdout 仅输出答案文本；内置工具缩减为 6 个核心工具（schema 约 2.7KB）并在进程内缓存一次；流式响应按完整行增量解析，不在 chunk 上做有损解码、不逐行搬移缓冲；同轮只读工具并发执行且文件 I/O 不占用异步任务线程；工具输出原地截断、审批预览只为写/执行类构建；TUI 空闲零重绘、流式输出按 tick 合批、工具结果按 `id` 匹配并 move 进界面项；长输出工具只保留上限内字节，溢出部分读出即丢，不常驻内存。日志只在操作/报错节点写入（流式 token 不写日志），禁用时一次原子读即返回，`debug` 级工具参数仅在开启 debug 时才构造。
 
 **一次用户输入的流程**：`repair_history` → 注入/刷新 system prompt → 压缩检查 → Provider 流式请求 → 若返回 `tool_calls`：连续只读调用并行执行、写/执行调用逐个审批与执行（`ToolStart`/`ToolEnd` 事件带 `id`、错误文本化回传）→ 回到模型，直到输出最终回答、达到 `max_turns`、或用户中断。UI 只消费统一事件流（`TextDelta` / `ThinkingDelta` / `ToolStart` / `ToolEnd` / `Notice`），TUI 与 inline 共用同一套引擎与会话逻辑。
 
 ## 开发与测试
 
 ```bash
-cargo test                        # 160 个单元测试（引擎修复/并行只读批/提示缓存/指令预算、上下文缓存前缀稳定与结构化摘要、上下文统计占比（含 1m 窗口）/对话与固定开销分离/手动强制压缩/清空判定/导出格式、模型按 provider/model 推断上下文窗口与显式覆盖、模型配置弹窗字段/Provider 草稿/上下文窗口自动跟随与手改覆盖/校验/掩码/脏确认/渲染与 toml_edit 保留式保存、`-cm` 别名解析、消息区 Tab/Shift+Tab 在工具与思考项间循环跳转、思考 Markdown 着色与代码高亮保留、消息区按显示宽度折行与样式保持、子智能体只读子集与防递归/独立上下文/并行/失败聚合/轮次上限/公平截断/schema 预算、TUI 顶部上下文对话用量/固定开销/占比与阈值配色、实时 ContextStats 事件、环境快照与尾部预算提示、流式解析/思考侧信道隔离与 UTF-8、inline 双通道输出（非 TTY 仅答案 / TTY 保留思考）、会话亲和头与实例头、工具 search 合并/上下文行与 schema 预算、工具分页与写改回执（创建/覆盖区分）、未知工具与越界 offset 可操作错误、exec_command 超时保留部分输出与双流共享预算、截断与拒绝提示、斜杠命令 Tab 补全与循环切换、配置白名单、~/.lac 布局与旧目录迁移、日志格式/级别/轮转/清理、技能解析与索引、Markdown 渲染、会话并发创建、跨进程锁与 ephemeral 不落盘、版本一致性、管理命令等）
+cargo test                        # 180 个单元测试（引擎修复/并行只读批/提示缓存/指令预算、上下文缓存前缀稳定与结构化摘要、上下文统计占比（含 1m 窗口）/对话与固定开销分离/手动强制压缩/清空判定/导出格式、模型按 provider/model 推断上下文窗口与显式覆盖、模型配置弹窗字段/Provider 草稿/上下文窗口自动跟随与手改覆盖/校验/掩码/脏确认/渲染与 toml_edit 保留式保存、`-cm` 别名解析、消息区 Tab/Shift+Tab 在工具与思考项间循环跳转、思考 Markdown 着色与代码高亮保留、消息区按显示宽度折行与样式保持、子智能体只读子集与防递归/独立上下文/并行/失败聚合/轮次上限/公平截断/schema 预算、TUI 顶部上下文对话用量/固定开销/占比与阈值配色、实时 ContextStats 事件、环境快照与尾部预算提示、流式解析/思考侧信道隔离与 UTF-8、inline 双通道输出（非 TTY 仅答案 / TTY 保留思考）、会话亲和头与实例头、工具 search 合并/上下文行与 schema 预算、工具分页与写改回执（创建/覆盖区分）、未知工具与越界 offset 可操作错误、exec_command 超时保留部分输出与双流共享预算、截断与拒绝提示、斜杠命令 Tab 补全与循环切换、配置白名单、~/.lac 布局与旧目录迁移、日志格式/级别/轮转/清理、技能解析与索引、Markdown 渲染、会话并发创建、跨进程锁与 ephemeral 不落盘、版本一致性、管理命令等）
 cargo clippy --all-targets        # 零警告
 cargo build
 ```

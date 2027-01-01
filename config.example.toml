@@ -49,14 +49,22 @@ skills_enabled = true        # false 时关闭技能索引与 skill 工具（会
 #   项目   从工作目录向上逐级查找 .lac/skills/
 # 新建模板：lac skill new <name> [--global]    查看：lac skill list / lac skill show <name>
 
-# MCP server（stdio），其工具会以 mcp__<server>__<tool> 注册，执行前按 execute 级权限审批
-[mcp.example]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
-# env = { API_KEY = "..." }
-
 # 操作与错误日志：逐行 JSONL，记录每个操作（模型请求、工具调用、审批、会话等）与所有报错
 log_enabled = true           # false 关闭日志（也可用环境变量 LAC_LOG=off）
 log_level = "info"           # debug（含完整工具参数）| info | warn | error
 # log_dir = "~/.lac/log"  # 默认 ~/.lac/log，支持 ~
 # 查看：lac logs [--limit N] [--errors] [--session <id>] [--json] [--path] [--clear]
+
+# 上下文压缩（当前对话）：enabled=false 时不做自动折叠/摘要、也不发软提醒，/compact 手动压缩仍可用
+# 会话内可用 /compact on|off|status 临时切换或查看（不写回本文件）；soft_ratio <= hard_ratio
+[compact]
+enabled = true         # 当前对话是否自动压缩上下文
+soft_ratio = 0.65      # 压缩比 1：软提醒阈值（占 context_window 比例）
+hard_ratio = 0.80      # 压缩比 2：自动压缩阈值（超过先折叠旧工具输出，仍超则摘要早期对话）
+keep_ratio = 0.50      # 压缩比 3：摘要后原样保留最近消息的比例（0.50 = 保留最新一半）
+
+# MCP server（stdio），其工具会以 mcp__<server>__<tool> 注册，执行前按 execute 级权限审批
+[mcp.example]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# env = { API_KEY = "..." }

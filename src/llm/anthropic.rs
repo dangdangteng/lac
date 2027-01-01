@@ -88,13 +88,11 @@ impl AnthropicProvider {
                     }
                     if let Some(calls) = &msg.tool_calls {
                         for call in calls {
-                            let input: Value = serde_json::from_str(&call.function.arguments)
-                                .unwrap_or_else(|_| json!({}));
                             blocks.push(json!({
                                 "type": "tool_use",
                                 "id": call.id,
                                 "name": call.function.name,
-                                "input": input
+                                "input": call.parsed_arguments()
                             }));
                         }
                     }
@@ -402,6 +400,7 @@ impl super::LlmProvider for AnthropicProvider {
                             arguments
                         },
                     },
+                    parsed_args: Default::default(),
                 })
                 .collect();
             return Ok(AssistantResponse {

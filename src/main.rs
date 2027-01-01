@@ -19,7 +19,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, ValueEnum};
 use config::{ApprovalMode, Config, ConfigOverrides, ProviderKind};
-use engine::context::{format_token_count, ContextManager, ContextStats};
+use engine::context::{format_ratio_percent, format_token_count, ContextManager, ContextStats};
 use engine::{Agent, AgentEvent};
 use llm::Message;
 use rustyline::completion::{Completer, Pair};
@@ -143,6 +143,7 @@ async fn main() -> Result<()> {
     if let Err(err) = &result {
         log::error_anyhow("app.error", err, json!({}));
     }
+    log::flush();
     result
 }
 
@@ -576,11 +577,12 @@ async fn run_turn(
     }
 
     // Persist whatever progress was made, including interrupted or failed turns;
-    // system prompts are recomputed on every run and never stored.
-    if let Err(err) = store.append_messages(
-        session_id,
-        messages.iter().skip(before).filter(|m| m.role != "system"),
-    ) {
+    // system prompts are recomputed on every run and never stored. One-shot
+    // tail hints (budget notes, warnings, failure hand-offs) are stripped so a
+    // resumed session never replays them as user/tool text.
+    let start = before.min(messages.len());
+    let persistable = crate::llm::persistable_messages(&messages[start..]);
+    if let Err(err) = store.append_messages(session_id, persistable.iter()) {
         log::error_anyhow(
             "session.append_error",
             &err,
@@ -709,7 +711,43 @@ async fn handle_slash_inner(
                 }
             }
         }
-        "/compact" => return Ok(Some(compact_context(config, agent, messages).await?)),
+        "/compact" => match parts.get(1).copied() {
+            None => return Ok(Some(compact_context(config, agent, messages).await?)),
+            Some("on") | Some("off") => {
+                let enabled = parts[1] == "on";
+                let mut next = (**config).clone();
+                next.compact.enabled = enabled;
+                *config = Arc::new(next);
+                sync_agent_config(agent, config);
+                log::info("compact.toggle", json!({ "enabled": enabled }));
+                let c = config.compact;
+                out.push(if enabled {
+                    format!(
+                        "已开启当前对话的自动上下文压缩：软提醒 {} / 自动压缩 {} / 摘要保留 {}。",
+                        format_ratio_percent(c.soft_ratio),
+                        format_ratio_percent(c.hard_ratio),
+                        format_ratio_percent(c.keep_ratio)
+                    )
+                } else {
+                    "已关闭当前对话的自动上下文压缩：达到阈值不再折叠旧工具输出或摘要早期对话（/compact 仍可手动压缩，/compact on 恢复）。".to_string()
+                });
+            }
+            Some("status") => {
+                let c = config.compact;
+                out.push(format!(
+                    "自动上下文压缩：{}（软提醒 {} / 自动压缩 {} / 摘要保留 {}）",
+                    if c.enabled { "开启" } else { "关闭" },
+                    format_ratio_percent(c.soft_ratio),
+                    format_ratio_percent(c.hard_ratio),
+                    format_ratio_percent(c.keep_ratio)
+                ));
+            }
+            Some(other) => {
+                return Err(anyhow!(
+                    "未知子命令 '/compact {other}'；用法：/compact（立即压缩）| /compact on|off | /compact status"
+                ))
+            }
+        },
         "/model" => match parts.get(1) {
             Some(name) => {
                 let mut next = (**config).clone();
@@ -935,7 +973,7 @@ async fn compact_context(
     agent: &mut Agent,
     messages: &mut Vec<Message>,
 ) -> Result<Vec<String>> {
-    let cm = ContextManager::new(config.effective_context_window());
+    let cm = ContextManager::with_settings(config.effective_context_window(), 1.0, config.compact);
     let tools_tokens = crate::tools::schema_tokens(agent.registry.schemas());
     let before = build_context_stats(agent, config, messages);
     let report = cm
@@ -1123,7 +1161,8 @@ fn help_lines() -> Vec<String> {
         "/help                  显示帮助",
         "/new | /clear         开始新会话（清空上下文与会话）",
         "/context [stats|clear|compact|export [path]] 上下文统计 / 清空 / 压缩 / 导出",
-        "/compact               手动压缩上下文（立即压缩，不等待 80% 阈值）",
+        "/compact on|off|status 开关当前对话的自动上下文压缩 / 查看压缩比",
+        "/compact               手动立即压缩上下文（不等自动压缩阈值）",
         "/model <name>          查看或切换模型",
         "/provider <name>       查看或切换 openai / anthropic / ollama / magpie",
         "/approval <mode>       查看或切换 prompt / auto / strict",
@@ -1148,7 +1187,7 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "开始新会话"),
     ("/clear", "开始新会话（同 /new）"),
     ("/context", "上下文统计/清空/压缩/导出"),
-    ("/compact", "手动压缩上下文"),
+    ("/compact", "手动压缩 / 开关自动压缩"),
     ("/model", "查看或切换模型"),
     ("/provider", "查看或切换 Provider"),
     ("/approval", "查看或切换审批策略"),
@@ -1163,6 +1202,7 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
 
 const SLASH_SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("/context", &["stats", "clear", "compact", "export"]),
+    ("/compact", &["on", "off", "status"]),
     ("/skills", &["list", "on", "off", "reload"]),
     ("/provider", &["openai", "anthropic", "ollama", "magpie"]),
     ("/approval", &["prompt", "auto", "strict"]),
@@ -1436,6 +1476,11 @@ mod slash_completion_tests {
             vec!["stats", "clear", "compact", "export"]
         );
         assert_eq!(candidates("/context ex").unwrap(), vec!["export"]);
+        assert_eq!(
+            candidates("/compact ").unwrap(),
+            vec!["on", "off", "status"]
+        );
+        assert_eq!(candidates("/compact o").unwrap(), vec!["on", "off"]);
         assert_eq!(candidates("/skills o").unwrap(), vec!["on", "off"]);
         assert_eq!(
             candidates("/skills ").unwrap(),
@@ -1519,6 +1564,7 @@ mod slash_completion_tests {
                         name: "read_file".into(),
                         arguments: r#"{"path":"src/main.rs"}"#.into(),
                     },
+                    parsed_args: Default::default(),
                 }]),
             ),
             Message::tool_result("c1", "fn main() {}"),
@@ -1529,6 +1575,7 @@ mod slash_completion_tests {
             tools_tokens: 20,
             message_tokens: 80,
             message_count: messages.len() - 1,
+            compact: Default::default(),
         };
         let text = format_context_export(
             &messages,
@@ -1565,7 +1612,8 @@ mod slash_completion_tests {
         for (cmd, options) in SLASH_SUBCOMMANDS {
             let line = help
                 .lines()
-                .find(|l| l.contains(cmd))
+                .find(|l| l.trim_start().starts_with(cmd))
+                .or_else(|| help.lines().find(|l| l.contains(cmd)))
                 .unwrap_or_else(|| panic!("help_lines misses {cmd}"));
             for opt in *options {
                 assert!(line.contains(opt), "{cmd} help line misses {opt}");

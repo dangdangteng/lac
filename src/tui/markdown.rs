@@ -54,30 +54,25 @@ impl MarkdownRenderer {
     /// Render model reasoning with Markdown + fenced-code highlighting, tinting
     /// prose in a single distinct color while keeping code syntax colors.
     pub fn render_thinking(&self, input: &str) -> Vec<Line<'static>> {
-        let mut lines = self.render(input);
-        for line in &mut lines {
-            for span in &mut line.spans {
-                if span.style.bg != Some(CODE_BG) {
-                    span.style.fg = Some(THINKING_COLOR);
-                    span.style.add_modifier.insert(Modifier::ITALIC);
-                }
-            }
-        }
-        lines
+        self.render_inner(input, true)
     }
 
     pub fn render(&self, input: &str) -> Vec<Line<'static>> {
+        self.render_inner(input, false)
+    }
+
+    fn render_inner(&self, input: &str, thinking: bool) -> Vec<Line<'static>> {
         let mut opts = Options::empty();
         opts.insert(Options::ENABLE_TABLES);
         opts.insert(Options::ENABLE_TASKLISTS);
         opts.insert(Options::ENABLE_STRIKETHROUGH);
-        let events: Vec<Event<'_>> = Parser::new_ext(input, opts).collect();
+        // Stream events lazily instead of collecting a Vec<Event> for the whole
+        // answer on every streaming redraw.
+        let mut iter = Parser::new_ext(input, opts).peekable();
         let mut out = Vec::new();
         let mut state = RenderState::default();
-        let mut i = 0;
-        while i < events.len() {
-            let event = &events[i];
-            match event {
+        while let Some(event) = iter.next() {
+            match &event {
                 Event::Start(tag) => match tag {
                     Tag::Paragraph => {
                         state.push_style(Style::default());
@@ -106,15 +101,15 @@ impl MarkdownRenderer {
                             )));
                         }
                         let mut code = String::new();
-                        i += 1;
-                        while i < events.len() {
-                            match &events[i] {
-                                Event::End(TagEnd::CodeBlock) => break,
-                                Event::Text(t) => code.push_str(t),
-                                _ => {}
+                        while let Some(peeked) = iter.peek() {
+                            if matches!(peeked, Event::End(TagEnd::CodeBlock)) {
+                                break;
                             }
-                            i += 1;
+                            if let Event::Text(t) = iter.next().unwrap() {
+                                code.push_str(&t);
+                            }
                         }
+                        let _ = iter.next(); // consume End(TagEnd::CodeBlock)
                         out.extend(self.highlight_code(&code, &lang));
                         continue;
                     }
@@ -251,11 +246,20 @@ impl MarkdownRenderer {
                 }
                 _ => {}
             }
-            i += 1;
         }
         state.flush_line(&mut out);
         while out.last().map(|l| l.spans.is_empty()).unwrap_or(false) {
             out.pop();
+        }
+        if thinking {
+            for line in &mut out {
+                for span in &mut line.spans {
+                    if span.style.bg != Some(CODE_BG) {
+                        span.style.fg = Some(THINKING_COLOR);
+                        span.style.add_modifier.insert(Modifier::ITALIC);
+                    }
+                }
+            }
         }
         out
     }
@@ -423,17 +427,16 @@ mod tests {
     #[test]
     fn thinking_render_tints_prose_and_keeps_code_highlight_colors() {
         let r = MarkdownRenderer::new();
-        let lines = r.render_thinking("分析 `src/main.rs`\n\n```rust\nfn main() { let x = 42; }\n```\n");
+        let lines =
+            r.render_thinking("分析 `src/main.rs`\n\n```rust\nfn main() { let x = 42; }\n```\n");
         let prose: Vec<_> = lines
             .iter()
             .flat_map(|l| l.spans.iter())
             .filter(|s| !s.content.is_empty() && s.style.bg != Some(CODE_BG))
             .collect();
         assert!(!prose.is_empty());
-        assert!(prose
-            .iter()
-            .all(|s| s.style.fg == Some(THINKING_COLOR)
-                && s.style.add_modifier.contains(Modifier::ITALIC)));
+        assert!(prose.iter().all(|s| s.style.fg == Some(THINKING_COLOR)
+            && s.style.add_modifier.contains(Modifier::ITALIC)));
         let code_spans: Vec<_> = lines
             .iter()
             .flat_map(|l| l.spans.iter())

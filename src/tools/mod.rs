@@ -32,6 +32,9 @@ pub struct ToolContext {
     pub approver: Arc<dyn Approver>,
     pub session_allow: Arc<AtomicBool>,
     pub skills: Arc<crate::skills::Skills>,
+    /// Learned `prompt_tokens / estimate` scale shared by the parent agent and
+    /// every subagent it spawns (see `llm::TokenCalibration`).
+    pub calibration: Arc<crate::llm::TokenCalibration>,
 }
 
 impl ToolContext {
@@ -43,6 +46,7 @@ impl ToolContext {
             approver,
             session_allow: Arc::new(AtomicBool::new(false)),
             skills,
+            calibration: Arc::new(crate::llm::TokenCalibration::new()),
         }
     }
 
@@ -133,6 +137,9 @@ pub struct Registry {
     /// them on every turn, and building them re-runs every tool's `parameters()`
     /// (fresh `json!` trees) plus sorting; the registry is immutable at runtime.
     schema_cache: OnceLock<Vec<ToolSchema>>,
+    /// Cached `schema_tokens(schemas)`; avoids re-serializing every tool's
+    /// `parameters` JSON on each context-stats emission.
+    schema_tokens_cache: OnceLock<usize>,
 }
 
 impl Default for Registry {
@@ -146,6 +153,7 @@ impl Registry {
         Self {
             tools: HashMap::new(),
             schema_cache: OnceLock::new(),
+            schema_tokens_cache: OnceLock::new(),
         }
     }
 
@@ -168,6 +176,13 @@ impl Registry {
             list.sort_by(|a, b| a.name.cmp(&b.name));
             list
         })
+    }
+
+    /// Cached token cost of the schemas in this registry.
+    pub fn schema_tokens(&self) -> usize {
+        *self
+            .schema_tokens_cache
+            .get_or_init(|| schema_tokens(self.schemas()))
     }
 
     pub fn names(&self) -> Vec<String> {

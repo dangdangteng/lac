@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -10,6 +11,43 @@ use walkdir::WalkDir;
 
 use super::{has_parent_traversal, Tool, ToolContext};
 use crate::error::Permission;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegexKind {
+    Pattern,
+    Literal,
+    Glob,
+}
+
+/// Small LRU of compiled regexes: agents commonly repeat the same search/glob
+/// pattern across turns, and `regex::Regex::new` is a non-trivial compilation.
+fn cached_regex(kind: RegexKind, pattern: &str) -> Result<regex::Regex> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(RegexKind, String, regex::Regex)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut list) = cache.lock() {
+        if let Some(pos) = list.iter().position(|(k, p, _)| *k == kind && p == pattern) {
+            let entry = list.remove(pos);
+            list.push(entry);
+            return Ok(list.last().unwrap().2.clone());
+        }
+    }
+    let source = match kind {
+        RegexKind::Literal => regex::escape(pattern),
+        RegexKind::Pattern | RegexKind::Glob => pattern.to_string(),
+    };
+    let re = regex::Regex::new(&source).context(match kind {
+        RegexKind::Glob => "无效的 glob 模式",
+        RegexKind::Pattern | RegexKind::Literal => "无效的正则表达式",
+    })?;
+    if let Ok(mut list) = cache.lock() {
+        if list.len() >= 8 {
+            list.remove(0);
+        }
+        list.push((kind, pattern.to_string(), re.clone()));
+    }
+    Ok(re)
+}
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -345,16 +383,25 @@ fn edit_file(args: &Value, ctx: &ToolContext) -> Result<String> {
     };
     let old = normalize(old_input);
     let new = normalize(new_input);
-    let count = content.matches(old.as_str()).count();
+    // For the common single-replacement case, stop scanning after the second
+    // occurrence instead of counting every match in the whole file.
+    let mut occurrences = content.match_indices(old.as_str());
+    let first_offset = occurrences.next().map(|(i, _)| i);
+    let count = match first_offset {
+        None => 0,
+        Some(_) if replace_all => content.matches(old.as_str()).count(),
+        Some(_) if occurrences.next().is_some() => 2,
+        Some(_) => 1,
+    };
     if count == 0 {
         return Err(anyhow!("{}", mismatch_hint(&content, &old)));
     }
     if count > 1 && !replace_all {
         return Err(anyhow!(
-            "old_string 出现 {count} 次，不唯一；请扩大上下文或设置 replace_all=true"
+            "old_string 出现多次，不唯一；请扩大上下文或设置 replace_all=true"
         ));
     }
-    let first_offset = content.find(old.as_str()).unwrap_or(0);
+    let first_offset = first_offset.unwrap_or(0);
     let start_line = 1 + content[..first_offset].matches('\n').count();
     let updated = if replace_all {
         content.replace(old.as_str(), new.as_str())
@@ -524,12 +571,14 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String> {
         .get("literal")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let re = if literal {
-        regex::Regex::new(&regex::escape(pattern))
-    } else {
-        regex::Regex::new(pattern)
-    }
-    .context("无效的正则表达式")?;
+    let re = cached_regex(
+        if literal {
+            RegexKind::Literal
+        } else {
+            RegexKind::Pattern
+        },
+        pattern,
+    )?;
     let target = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     if has_parent_traversal(target) {
         return Err(anyhow!("不允许使用 '..' 路径成分"));
@@ -557,7 +606,7 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String> {
     // Deduplicate by (file, line): adjacent matches share context lines, and a
     // line that is both context and a match is emitted once, with the match
     // marker winning over the context marker.
-    let mut hits: BTreeMap<(String, usize), (bool, String)> = BTreeMap::new();
+    let mut hits: BTreeMap<(Rc<str>, usize), (bool, String)> = BTreeMap::new();
     let mut matched_lines = 0usize;
     let mut truncated = false;
     'outer: for entry in WalkDir::new(&root)
@@ -607,35 +656,36 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String> {
             continue; // binary file
         }
         let text = decode_text(&bytes);
-        // First pass records only matching line numbers: files without a match
-        // (the vast majority during a repo-wide search) skip line collection.
-        let mut file_matches: Vec<usize> = Vec::new();
-        for (i, line) in text.lines().enumerate() {
+        // Single pass over lines: collect the path once and emit match + context
+        // lines directly (BTreeMap deduplicates overlaps). Files with no match
+        // never materialize a line vector.
+        // Cheap whole-buffer prefilter avoids splitting/allocating a line vec
+        // for the vast majority of files that have no match.
+        if !re.is_match(&text) {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let mut rel: Option<Rc<str>> = None;
+        for (i, line) in lines.iter().enumerate() {
             if !re.is_match(line) {
                 continue;
             }
             matched_lines += 1;
-            file_matches.push(i);
-            if matched_lines >= max_results {
-                truncated = true;
-                break;
-            }
-        }
-        if file_matches.is_empty() {
-            continue;
-        }
-        let lines: Vec<&str> = text.lines().collect();
-        let rel = entry
-            .path()
-            .strip_prefix(&base)
-            .unwrap_or(entry.path())
-            .display()
-            .to_string();
-        for i in file_matches {
+            // Only matched files allocate the relative path and Rc key.
+            let rel = rel.get_or_insert_with(|| {
+                Rc::from(
+                    entry
+                        .path()
+                        .strip_prefix(&base)
+                        .unwrap_or(entry.path())
+                        .display()
+                        .to_string(),
+                )
+            });
             let from = i.saturating_sub(context);
             let to = (i + context).min(lines.len().saturating_sub(1));
             for (j, ctx_line) in lines.iter().enumerate().take(to + 1).skip(from) {
-                let key = (rel.clone(), j + 1);
+                let key = (Rc::clone(rel), j + 1);
                 if j == i {
                     hits.entry(key)
                         .and_modify(|e| e.0 = true)
@@ -644,6 +694,10 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String> {
                     hits.entry(key)
                         .or_insert_with(|| (false, snippet_line(ctx_line)));
                 }
+            }
+            if matched_lines >= max_results {
+                truncated = true;
+                break;
             }
         }
         if truncated {
@@ -754,7 +808,7 @@ fn glob_to_regex(pattern: &str) -> Result<regex::Regex> {
         }
     }
     out.push('$');
-    regex::Regex::new(&out).context("无效的 glob 模式")
+    cached_regex(RegexKind::Glob, &out)
 }
 
 /// Escapes one character for a regex without allocating a temporary String per

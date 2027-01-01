@@ -144,6 +144,7 @@ fn apply_line(
                     name: name.to_string(),
                     arguments: args,
                 },
+                parsed_args: Default::default(),
             });
         }
     }

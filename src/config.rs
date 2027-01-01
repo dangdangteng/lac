@@ -108,6 +108,82 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
 }
 
+/// Context compaction behaviour for the current conversation (`[compact]`).
+///
+/// `enabled` is the per-conversation switch: when false, automatic folding and
+/// summarization are skipped (manual `/compact` still works). The three ratios
+/// control when and how much is compressed; all are fractions of the window or
+/// of the message list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactConfig {
+    /// Whether automatic compaction (fold + summarize) is enabled.
+    pub enabled: bool,
+    /// Soft warning threshold as a fraction of the context window.
+    pub soft_ratio: f64,
+    /// Automatic fold/summarize threshold as a fraction of the context window.
+    pub hard_ratio: f64,
+    /// Share of the newest messages kept verbatim after summarizing.
+    pub keep_ratio: f64,
+}
+
+impl Default for CompactConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            soft_ratio: 0.65,
+            hard_ratio: 0.80,
+            keep_ratio: 0.50,
+        }
+    }
+}
+
+impl CompactConfig {
+    pub fn soft_tokens(&self, window: usize) -> usize {
+        (window as f64 * self.soft_ratio) as usize
+    }
+
+    pub fn hard_tokens(&self, window: usize) -> usize {
+        (window as f64 * self.hard_ratio) as usize
+    }
+
+    /// Reject out-of-range ratios or `soft_ratio > hard_ratio` with a message
+    /// naming the offending key so config mistakes surface at startup.
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("soft_ratio", self.soft_ratio),
+            ("hard_ratio", self.hard_ratio),
+        ] {
+            if !(value > 0.0 && value <= 1.0) {
+                return Err(anyhow!(
+                    "compact.{name} 必须在 (0, 1] 范围内（当前 {value}）"
+                ));
+            }
+        }
+        if self.soft_ratio > self.hard_ratio {
+            return Err(anyhow!(
+                "compact.soft_ratio（{}）不能大于 compact.hard_ratio（{}）",
+                self.soft_ratio,
+                self.hard_ratio
+            ));
+        }
+        if !(self.keep_ratio > 0.0 && self.keep_ratio < 1.0) {
+            return Err(anyhow!(
+                "compact.keep_ratio 必须在 (0, 1) 范围内（当前 {}）",
+                self.keep_ratio
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RawCompact {
+    enabled: Option<bool>,
+    soft_ratio: Option<f64>,
+    hard_ratio: Option<f64>,
+    keep_ratio: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub provider: ProviderKind,
@@ -118,6 +194,8 @@ pub struct Config {
     /// Explicit context window override. `None` infers the window from the
     /// active provider/model so switching models does not keep a stale 128k.
     pub context_window: Option<usize>,
+    /// Context compaction switch and ratios for the current conversation.
+    pub compact: CompactConfig,
     pub max_output_tokens: usize,
     pub temperature: Option<f32>,
     pub approval: ApprovalMode,
@@ -161,6 +239,7 @@ impl Default for Config {
             base_url: None,
             max_turns: 24,
             context_window: None,
+            compact: CompactConfig::default(),
             max_output_tokens: 8192,
             temperature: None,
             approval: ApprovalMode::Prompt,
@@ -279,6 +358,7 @@ impl Config {
         cfg.merge_file(&workdir.join(".lac").join("config.toml"))?;
         cfg.merge_env();
         cfg.apply_overrides(overrides);
+        cfg.compact.validate()?;
 
         // Discover project instruction files, nearest directory wins per filename.
         for name in ["AGENT.md", "AGENTS.md", "CLAUDE.md", "LAC.md"] {
@@ -300,8 +380,7 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let partial: RawConfig =
             toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
-        self.merge_partial(partial);
-        Ok(())
+        self.merge_partial(partial)
     }
 
     fn merge_env(&mut self) {
@@ -361,11 +440,11 @@ impl Config {
         }
     }
 
-    fn merge_partial(&mut self, p: RawConfig) {
+    fn merge_partial(&mut self, p: RawConfig) -> Result<()> {
         if let Some(v) = p.provider {
-            if let Ok(k) = v.parse::<ProviderKind>() {
-                self.provider = k;
-            }
+            self.provider = v
+                .parse::<ProviderKind>()
+                .with_context(|| format!("配置 provider = '{v}' 无效"))?;
         }
         if let Some(v) = p.model {
             self.model = v;
@@ -379,8 +458,25 @@ impl Config {
         if let Some(v) = p.max_turns {
             self.max_turns = v;
         }
-        if let Some(v) = p.context_window.filter(|&window| window > 0) {
+        if let Some(v) = p.context_window {
+            if v == 0 {
+                return Err(anyhow!("配置 context_window 必须大于 0"));
+            }
             self.context_window = Some(v);
+        }
+        if let Some(c) = p.compact {
+            if let Some(v) = c.enabled {
+                self.compact.enabled = v;
+            }
+            if let Some(v) = c.soft_ratio {
+                self.compact.soft_ratio = v;
+            }
+            if let Some(v) = c.hard_ratio {
+                self.compact.hard_ratio = v;
+            }
+            if let Some(v) = c.keep_ratio {
+                self.compact.keep_ratio = v;
+            }
         }
         if let Some(v) = p.max_output_tokens {
             self.max_output_tokens = v;
@@ -389,9 +485,9 @@ impl Config {
             self.temperature = Some(v);
         }
         if let Some(v) = p.approval {
-            if let Ok(m) = v.parse::<ApprovalMode>() {
-                self.approval = m;
-            }
+            self.approval = v
+                .parse::<ApprovalMode>()
+                .with_context(|| format!("配置 approval = '{v}' 无效"))?;
         }
         if let Some(v) = p.workspace_only {
             self.workspace_only = v;
@@ -437,6 +533,7 @@ impl Config {
         if let Some(v) = p.log_dir {
             self.log_dir = Some(v);
         }
+        Ok(())
     }
 
     fn apply_overrides(&mut self, o: ConfigOverrides) {
@@ -519,9 +616,7 @@ pub fn infer_context_window(provider: ProviderKind, model: &str) -> usize {
         1_047_576
     } else if leaf.contains("gpt-5") {
         400_000
-    } else if leaf.starts_with("gpt-4o")
-        || leaf.contains("gpt-4-turbo")
-        || leaf.contains("gpt-4.5")
+    } else if leaf.starts_with("gpt-4o") || leaf.contains("gpt-4-turbo") || leaf.contains("gpt-4.5")
     {
         128_000
     } else if leaf == "gpt-4" || leaf.starts_with("gpt-4-0") {
@@ -824,6 +919,7 @@ struct RawConfig {
     base_url: Option<String>,
     max_turns: Option<usize>,
     context_window: Option<usize>,
+    compact: Option<RawCompact>,
     max_output_tokens: Option<usize>,
     temperature: Option<f32>,
     approval: Option<String>,
@@ -1000,7 +1096,8 @@ mod tests {
             instructions_total_max_chars: Some(4321),
             stream_idle_timeout_secs: Some(45),
             ..Default::default()
-        });
+        })
+        .unwrap();
         assert_eq!(cfg.provider, ProviderKind::Anthropic);
         assert_eq!(cfg.effective_model(), "claude-test");
         assert_eq!(cfg.max_turns, 5);
@@ -1010,6 +1107,115 @@ mod tests {
         assert_eq!(cfg.instructions_max_chars, 1234);
         assert_eq!(cfg.instructions_total_max_chars, 4321);
         assert_eq!(cfg.stream_idle_timeout_secs, 45);
+    }
+
+    #[test]
+    fn rejects_invalid_provider_approval_and_context_window() {
+        let mut cfg = Config::default();
+        let err = cfg
+            .merge_partial(RawConfig {
+                provider: Some("openaii".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("provider"), "{err:#}");
+        let err = cfg
+            .merge_partial(RawConfig {
+                approval: Some("yolo".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("approval"), "{err:#}");
+        let err = cfg
+            .merge_partial(RawConfig {
+                context_window: Some(0),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("context_window"), "{err:#}");
+    }
+
+    #[test]
+    fn parses_compact_table_and_keeps_defaults_for_missing_keys() {
+        let mut cfg = Config::default();
+        cfg.merge_partial(RawConfig {
+            compact: Some(RawCompact {
+                enabled: Some(false),
+                soft_ratio: Some(0.5),
+                hard_ratio: Some(0.7),
+                keep_ratio: Some(0.25),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!cfg.compact.enabled);
+        assert_eq!(cfg.compact.soft_ratio, 0.5);
+        assert_eq!(cfg.compact.hard_ratio, 0.7);
+        assert_eq!(cfg.compact.keep_ratio, 0.25);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[compact]\nenabled = false\nhard_ratio = 0.9\n").unwrap();
+        let mut loaded = Config::default();
+        loaded.merge_file(&path).unwrap();
+        assert!(!loaded.compact.enabled);
+        assert_eq!(loaded.compact.hard_ratio, 0.9);
+        assert_eq!(loaded.compact.soft_ratio, 0.65);
+        assert_eq!(loaded.compact.keep_ratio, 0.5);
+        loaded.compact.validate().unwrap();
+
+        // `Config::load` fails fast on an invalid ratio in project config.
+        let project = dir.path().join(".lac");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("config.toml"),
+            "[compact]\nsoft_ratio = 0.95\nhard_ratio = 0.8\n",
+        )
+        .unwrap();
+        assert!(Config::load(dir.path(), ConfigOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn validates_compact_ratios() {
+        let cases = [
+            (
+                CompactConfig {
+                    soft_ratio: 0.0,
+                    ..Default::default()
+                },
+                "soft_ratio",
+            ),
+            (
+                CompactConfig {
+                    hard_ratio: 1.2,
+                    ..Default::default()
+                },
+                "hard_ratio",
+            ),
+            (
+                CompactConfig {
+                    soft_ratio: 0.9,
+                    hard_ratio: 0.8,
+                    ..Default::default()
+                },
+                "不能大于",
+            ),
+            (
+                CompactConfig {
+                    keep_ratio: 1.0,
+                    ..Default::default()
+                },
+                "keep_ratio",
+            ),
+        ];
+        for (cfg, needle) in cases {
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(needle), "err={err}");
+        }
+        let default = CompactConfig::default();
+        default.validate().unwrap();
+        assert_eq!(default.soft_tokens(1_000), 650);
+        assert_eq!(default.hard_tokens(1_000), 800);
     }
 
     #[test]

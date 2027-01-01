@@ -168,6 +168,7 @@ impl Skills {
             load_dir(&dir, "项目", &mut map, &mut warnings);
         }
 
+        bump_skills_generation();
         Self {
             items: map.into_values().collect(),
             warnings,
@@ -176,12 +177,26 @@ impl Skills {
             index_cache: Mutex::new(None),
         }
     }
+}
 
-    /// Builds a skill set from explicit items (used by tests).
-    #[cfg(test)]
+/// Monotonic generation bumped whenever any skill set or enable flag changes.
+/// `Agent` uses it to invalidate the cached system-prompt token estimate.
+static SKILLS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn skills_generation() -> u64 {
+    SKILLS_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn bump_skills_generation() {
+    SKILLS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Skills {
+    /// Builds a skill set from explicit items (used by tests and read-only subagents).
     pub fn from_items(items: Vec<Skill>, enabled: bool) -> Self {
         let mut items = items;
         items.sort_by(|a, b| a.name.cmp(&b.name));
+        bump_skills_generation();
         Self {
             items,
             warnings: Vec::new(),
@@ -206,6 +221,7 @@ impl Skills {
     pub fn set_enabled(&self, on: bool) {
         if self.enabled.swap(on, Ordering::Relaxed) != on {
             *self.index_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            bump_skills_generation();
         }
     }
 
@@ -905,6 +921,7 @@ mod tests {
             approver: std::sync::Arc::new(crate::tools::approval::AutoApprover),
             session_allow: std::sync::Arc::new(AtomicBool::new(false)),
             skills: std::sync::Arc::new(skills),
+            calibration: std::sync::Arc::new(crate::llm::TokenCalibration::new()),
         }
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "lac"
-version = "1.0.25"
+version = "1.0.29"
 edition = "2021"
 description = "A Rust CLI coding agent with pluggable LLM providers and tools"
 license = "MIT"
