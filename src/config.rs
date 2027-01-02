@@ -361,7 +361,7 @@ impl Config {
         cfg.compact.validate()?;
 
         // Discover project instruction files, nearest directory wins per filename.
-        for name in ["AGENT.md", "AGENTS.md", "CLAUDE.md", "LAC.md"] {
+        for name in ["AGENTS.md", "AGENTS.md", "CLAUDE.md", "LAC.md"] {
             if let Some(path) = find_upwards(workdir, name) {
                 let path = path.canonicalize().unwrap_or(path);
                 if !cfg.project_instructions.contains(&path) {

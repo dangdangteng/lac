@@ -1,4 +1,4 @@
-# AGENT.md — lac 不变量
+# AGENTS.md — lac 不变量
 **当前版本：1.0.29** · 注入 system prompt（4000 字符），全量零截断；新规则并入已有条目，迭代史见 `CHANGELOG.md`。
 
 **定位**：纯 Rust 单 crate 终端编码代理（多 Provider、6 工具 + `subagent`、技能、三级审批、JSONL 会话、TUI/inline）。lac 负责小请求体与高缓存命中；模型负责准确率。

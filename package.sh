@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build the release binary and create the distributable archive.
 # The archive ships only `lac` and config.example.toml:
-# - project instruction files (AGENT.md/AGENTS.md/CLAUDE.md/LAC.md) are auto-injected
+# - project instruction files (AGENTS.md/AGENTS.md/CLAUDE.md/LAC.md) are auto-injected
 #   into every system prompt when lac runs in the unpacked directory, so shipping the
-#   repository's own AGENT.md would burn tokens on developer docs;
+#   repository's own AGENTS.md would burn tokens on developer docs;
 # - skills/ is already compiled into the binary via include_str!;
-# - README / AGENT.md are not needed at runtime (`lac help` has built-in docs).
+# - README / AGENTS.md are not needed at runtime (`lac help` has built-in docs).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"

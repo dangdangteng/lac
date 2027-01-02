@@ -1403,16 +1403,16 @@ fn sync_agent_config(agent: &mut Agent, config: &Arc<Config>) {
 
 #[cfg(test)]
 mod version_tests {
-    /// The iteration version in AGENT.md and the crate version (which drives
+    /// The iteration version in AGENTS.md and the crate version (which drives
     /// `lac --version`, help, doctor and package.sh naming) must stay in sync.
     #[test]
     fn crate_version_matches_project_docs() {
         let version = env!("CARGO_PKG_VERSION");
-        let agent = include_str!("../AGENT.md");
+        let agent = include_str!("../AGENTS.md");
         let marker = format!("**当前版本：{version}**");
         assert!(
             agent.contains(&marker),
-            "AGENT.md 缺少 {marker}：Cargo.toml 版本与项目文档版本不一致"
+            "AGENTS.md 缺少 {marker}：Cargo.toml 版本与项目文档版本不一致"
         );
         let readme = include_str!("../README.md");
         let readme_marker = format!("当前版本：{version}");

@@ -63,7 +63,7 @@ fn overview() -> String {
         "  logs        查看操作与错误日志（--errors / --session / --path / --clear）".into(),
         "  uninstall   卸载：删除二进制、配置与会话数据".into(),
         "  doctor      环境自检：配置、凭据、目录、工具、模型端点".into(),
-        "  init        生成全局配置，或项目级 .lac/config.toml 与 AGENT.md".into(),
+        "  init        生成全局配置，或项目级 .lac/config.toml 与 AGENTS.md".into(),
         "  help [主题] 查看总体帮助或主题文档".into(),
         String::new(),
         bold("快速上手"),

@@ -143,7 +143,7 @@ pub async fn run(args: DoctorArgs, workdir: &Path) -> Result<()> {
                 r.item(
                     Level::Info,
                     "项目指令",
-                    "未发现 AGENT.md / AGENTS.md / CLAUDE.md / LAC.md",
+                    "未发现 AGENTS.md / AGENTS.md / CLAUDE.md / LAC.md",
                 );
             } else {
                 let joined = cfg

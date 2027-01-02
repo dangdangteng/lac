@@ -1971,7 +1971,7 @@ mod tests {
     #[tokio::test]
     async fn system_prompt_is_cached_and_skills_index_is_dynamic() {
         let dir = tempfile::tempdir().unwrap();
-        let instr = dir.path().join("AGENT.md");
+        let instr = dir.path().join("AGENTS.md");
         std::fs::write(&instr, "PROJECT-RULE-ONE").unwrap();
         let provider = TwoReadsProvider {
             turns: std::sync::atomic::AtomicUsize::new(0),

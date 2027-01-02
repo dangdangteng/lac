@@ -1,6 +1,6 @@
 # DEVELOPMENT.md — 开发参考
 
-硬不变量以 `AGENT.md` 为准（会全量注入 system prompt，因此只保留精简规则）；迭代史见 `CHANGELOG.md`。本文件放不进注入预算的代码地图、扩展接线与风格约定，改代码时按需读取。
+硬不变量以 `AGENTS.md` 为准（会全量注入 system prompt，因此只保留精简规则）；迭代史见 `CHANGELOG.md`。本文件放不进注入预算的代码地图、扩展接线与风格约定，改代码时按需读取。
 
 ## 代码地图
 

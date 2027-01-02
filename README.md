@@ -48,7 +48,7 @@ cargo build --release          # 产物：target/release/lac
 ./package.sh                   # 生成 dist/lac-<版本>-<target>.tar.gz 与 .sha256
 ```
 
-`package.sh` 仅打包 `lac` 与 `config.example.toml`（白名单校验，任何多余文件都会导致打包失败）：不包含 `AGENT.md` 等会被自动注入的项目指令文件（避免解压目录中的开发文档被当成项目指令消耗 token），也不包含已通过 `include_str!` 编译进二进制的 `skills/` 与 `README.md`（运行时文档见内置 `lac help`）。
+`package.sh` 仅打包 `lac` 与 `config.example.toml`（白名单校验，任何多余文件都会导致打包失败）：不包含 `AGENTS.md` 等会被自动注入的项目指令文件（避免解压目录中的开发文档被当成项目指令消耗 token），也不包含已通过 `include_str!` 编译进二进制的 `skills/` 与 `README.md`（运行时文档见内置 `lac help`）。
 
 Release 配置（`Cargo.toml`）：`opt-level = 3`、fat LTO（`lto = true`）、`codegen-units = 1`、`panic = "abort"`、`strip = true`；依赖按需裁剪特性（`syntect` 使用纯 Rust 正则后端，不引入 onig / plist / YAML；`tokio` 仅启用实际用到的特性；`futures` 不启用 executor），以减小二进制与发行包体积并降低启动开销。
 
@@ -94,7 +94,7 @@ lac --resume            # 恢复最近一次会话
 lac --resume 20261230   # 支持会话 ID 前缀
 
 # 配置与自检
-lac init --project      # 生成全局配置 + 项目 .lac/config.toml 与 AGENT.md
+lac init --project      # 生成全局配置 + 项目 .lac/config.toml 与 AGENTS.md
 lac doctor              # 检查配置、凭据、目录、工具、技能与模型端点
 lac help tools          # 主题帮助（tools keys slash config security mcp sessions skills logs install uninstall doctor init）
 
@@ -213,7 +213,7 @@ lac logs --clear [--yes]     # 删除所有日志文件（默认需确认）
 
 ```bash
 lac init             # 生成全局配置（已存在跳过）
-lac init --project   # 同时生成项目 .lac/config.toml 与 AGENT.md
+lac init --project   # 同时生成项目 .lac/config.toml 与 AGENTS.md
 lac init --force     # 覆盖已存在文件
 ```
 
@@ -547,18 +547,18 @@ env = { SOME_KEY = "value" }
 
 启动时从工作目录向上查找以下文件，找到后注入 system prompt（**只在启动时读取一次**，会话中途修改文件需重启 lac 生效）：
 
-`AGENT.md` → `AGENTS.md` → `CLAUDE.md` → `LAC.md`（每种文件名取最近目录的一个，全部附加）
+`AGENTS.md` → `AGENTS.md` → `CLAUDE.md` → `LAC.md`（每种文件名取最近目录的一个，全部附加）
 
 **注入预算**：默认单个文件最多 4000 字符、全部合计 6000 字符（`instructions_max_chars` / `instructions_total_max_chars`）。超限时保留前 2/3 与后 1/3，并插入截断标记与完整文件路径，模型需要时可用 `read_file` 分段读取；超出总预算的文件只保留路径提示。这样仓库里存在数百 KB 的 `AGENTS.md` 时也不会把每次请求撑到数万 token。
 
-前提是这些文件确实用于项目协作；发行包只携带二进制与配置模板（不包含 `AGENT.md` 与 `README.md`），因此从压缩包解压后直接运行不会误注入开发指令。
+前提是这些文件确实用于项目协作；发行包只携带二进制与配置模板（不包含 `AGENTS.md` 与 `README.md`），因此从压缩包解压后直接运行不会误注入开发指令。
 
-本仓库自带的协作约定见 [`AGENT.md`](AGENT.md)（含项目迭代版本号与变更记录）。
+本仓库自带的协作约定见 [`AGENTS.md`](AGENTS.md)（含项目迭代版本号与变更记录）。
 
 ## 架构说明
 
 ```
-package.sh          发行打包（仅含 lac 与 config.example.toml，白名单校验；排除 AGENT.md 等项目指令、README 与已编译的 skills/）
+package.sh          发行打包（仅含 lac 与 config.example.toml，白名单校验；排除 AGENTS.md 等项目指令、README 与已编译的 skills/）
 build.rs            注入 LAC_TARGET（Cargo target triple），供 install / doctor / help 使用
 skills/             6 个内置技能源文件（经 include_str! 编译进二进制，不随发行包分发）
 src/
@@ -574,7 +574,7 @@ src/
 │   ├── logs.rs      lac logs 查看/筛选/清空日志
 │   ├── uninstall.rs 卸载：计划、大小统计、符号链接、安全删除
 │   ├── doctor.rs    环境自检与 --net 端点探测
-│   ├── init.rs      全局/项目配置与 AGENT.md 模板
+│   ├── init.rs      全局/项目配置与 AGENTS.md 模板
 │   └── help.rs      内置主题帮助
 ├── engine/
 │   ├── mod.rs       Agent（静态 system prompt 缓存 + 日期/git 分支快照、ReAct 循环、只读工具并行批、尾部预算提示、取消、repair_history、思考流事件）
@@ -611,7 +611,7 @@ cargo clippy --all-targets        # 零警告
 cargo build
 ```
 
-无真实模型时的端到端验证：启动本地 HTTP 服务模拟 OpenAI SSE（`POST /v1/chat/completions`，流式返回 `data: {...}\n\n`），用 `lac --base-url http://127.0.0.1:PORT/v1` 驱动——可验证技能索引在 system prompt 中、正文只在 `skill` 工具调用后出现、重复加载只返回短确认，以及同轮连续只读工具调用并行执行且结果按调用顺序回填、写操作在只读批之后才执行；日志链路可验证操作与报错事件写入 JSONL（含工具失败、审批、模型连接失败、CLI 参数错误）、`lac logs --errors/--session/--json/--path/--clear`、`LAC_LOG=off` 不写日志、`LAC_LOG_DIR` 自定义目录；管理命令用本地 mock 二进制、并在临时 `HOME`/工作目录下验证 `install`（替换已有 lac、`--to`、非交互拒绝、忽略同名非 lac 程序）、`uninstall`（`--dry-run`、`--keep-*`、PATH 符号链接、非交互拒绝）、`doctor`（`--net`、缺 Key、配置损坏、技能计数、日志目录）、`init` 与 `help`；交互界面可用 Python 的 `pty` 模块发送按键验证（含 `/skills` 系列命令与 `lac -cm` 模型配置弹窗的字段编辑、校验、保存/取消，临时 `HOME` 下确认全局配置仅被保留式更新且日志无明文 API Key）。开发约定与扩展指南见 [`AGENT.md`](AGENT.md)。
+无真实模型时的端到端验证：启动本地 HTTP 服务模拟 OpenAI SSE（`POST /v1/chat/completions`，流式返回 `data: {...}\n\n`），用 `lac --base-url http://127.0.0.1:PORT/v1` 驱动——可验证技能索引在 system prompt 中、正文只在 `skill` 工具调用后出现、重复加载只返回短确认，以及同轮连续只读工具调用并行执行且结果按调用顺序回填、写操作在只读批之后才执行；日志链路可验证操作与报错事件写入 JSONL（含工具失败、审批、模型连接失败、CLI 参数错误）、`lac logs --errors/--session/--json/--path/--clear`、`LAC_LOG=off` 不写日志、`LAC_LOG_DIR` 自定义目录；管理命令用本地 mock 二进制、并在临时 `HOME`/工作目录下验证 `install`（替换已有 lac、`--to`、非交互拒绝、忽略同名非 lac 程序）、`uninstall`（`--dry-run`、`--keep-*`、PATH 符号链接、非交互拒绝）、`doctor`（`--net`、缺 Key、配置损坏、技能计数、日志目录）、`init` 与 `help`；交互界面可用 Python 的 `pty` 模块发送按键验证（含 `/skills` 系列命令与 `lac -cm` 模型配置弹窗的字段编辑、校验、保存/取消，临时 `HOME` 下确认全局配置仅被保留式更新且日志无明文 API Key）。开发约定与扩展指南见 [`AGENTS.md`](AGENTS.md)。
 
 ## 已知限制
 
@@ -621,7 +621,7 @@ cargo build
 - 多个实例共享日志文件但各自创建独立会话；同一会话同一时间只允许一个进程写入（`<id>.lock` 排他锁，第二个 `--resume` 会被拒绝）。
 - 同一轮中连续的只读工具调用并行执行；写 / 执行类工具与 MCP 工具仍逐个审批、逐个运行。
 - `subagent` 仅做只读研究，不能修改文件、执行命令或继续派生子智能体；子智能体轮次上限为 `min(max_turns, 8)`、全局并发 4，其内部模型调用与 token 消耗独立统计，过大的任务结果会被公平截断。
-- 项目指令文件（`AGENT.md` 等）只在启动时读取一次，修改后需重启会话生效。
+- 项目指令文件（`AGENTS.md` 等）只在启动时读取一次，修改后需重启会话生效。
 - token 估算为近似值（ASCII 约 4 字节/token、非 ASCII 按 1 token/字保守估算，并把固定工具 schema 计入），非精确分词。
 - `exec_command` 依赖 `sh -c` 与 Unix 进程组，面向 macOS / Linux。
 - 会话文件不会自动清理，可用 `/delete`、`lac --sessions` 管理，或在卸载时整体清除。脚本/自动化调用请加 `--no-session`（或设置临时 `HOME`），否则每次运行也会在 `~/.lac/sessions` 留下一个会话记录。

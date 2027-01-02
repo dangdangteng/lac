@@ -64,7 +64,7 @@ const PROJECT_CONFIG_TEMPLATE: &str = r#"# lac 项目级配置（仅对当前项
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 "#;
 
-const AGENT_TEMPLATE: &str = r##"# AGENT.md
+const AGENT_TEMPLATE: &str = r##"# AGENTS.md
 
 本文件会被 `lac` 自动注入 system prompt，用来告诉 AI 在本仓库工作的约定。
 
@@ -89,7 +89,7 @@ cargo clippy --all-targets
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// 同时在当前工作目录生成项目级 .lac/config.toml 与 AGENT.md
+    /// 同时在当前工作目录生成项目级 .lac/config.toml 与 AGENTS.md
     #[arg(long)]
     pub project: bool,
     /// 覆盖已存在的文件
@@ -116,7 +116,7 @@ pub fn run(args: InitArgs, workdir: &Path) -> Result<()> {
         let outcome = write_template(&project_cfg, PROJECT_CONFIG_TEMPLATE, args.force)?;
         report(&project_cfg, outcome, "项目配置");
 
-        let agent = workdir.join("AGENT.md");
+        let agent = workdir.join("AGENTS.md");
         let outcome = write_template(&agent, AGENT_TEMPLATE, args.force)?;
         report(&agent, outcome, "项目指令模板");
     }
@@ -127,7 +127,7 @@ pub fn run(args: InitArgs, workdir: &Path) -> Result<()> {
     println!("  3. 在项目目录运行 {} 开始对话", bold("lac"));
     if !args.project {
         println!(
-            "  {} 在项目目录运行 `lac init --project` 可生成项目级配置与 AGENT.md 模板。",
+            "  {} 在项目目录运行 `lac init --project` 可生成项目级配置与 AGENTS.md 模板。",
             dim("提示：")
         );
     }

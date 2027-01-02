@@ -30,7 +30,7 @@ pub enum Command {
     Uninstall(uninstall::UninstallArgs),
     /// 环境自检：配置、凭据、目录、工具与模型端点
     Doctor(doctor::DoctorArgs),
-    /// 生成全局配置或项目级配置 / AGENT.md 模板
+    /// 生成全局配置或项目级配置 / AGENTS.md 模板
     Init(init::InitArgs),
     /// 管理技能：列出、查看或新建技能模板
     #[command(alias = "skills")]
